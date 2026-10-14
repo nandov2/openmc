@@ -9,10 +9,18 @@ import matplotlib
 
 matplotlib.use("Agg")  # write files; no display needed (WSL)
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.colors import to_rgb
 
-from .geometry import Build
+from .geometry import Build, miller_rz
 from .params import GeneromakParams
+from .source import (E0_NEUTRON_EV, M_RAT_DT, PlasmaSource, sigma_v_dt,
+                     temperature_keV)
+
+# Series colors for comparisons (same categorical order as materials).
+OPENMC_COLOR = "#2a78d6"     # blue: what OpenMC sampled
+REFERENCE_COLOR = "#eb6834"  # orange: independent reference / expectation
+THIRD_COLOR = "#1baf7a"      # aqua
 
 # One fixed color per material key (colorblind-validated categorical order).
 # Void cells are left white.
@@ -73,4 +81,72 @@ def plot_geometry(build: Build, p: GeneromakParams, path: str) -> None:
                  f"kappa={p.kappa}, delta={p.delta}")
     fig.tight_layout()
     fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_source_check(p: GeneromakParams, plasma: PlasmaSource,
+                      R, Z, rho, E, R_ref, Z_ref, rho_ref, path: str) -> None:
+    """Six panels comparing OpenMC's sampled source with expectations:
+    birth map, model profiles, rho / R / Z distributions (OpenMC vs the
+    independent rejection sampler), and the energy spectrum (vs Muir)."""
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9))
+
+    # (a) Where neutrons are born, with the plasma boundary.
+    ax = axes[0, 0]
+    counts, r_edges, z_edges = np.histogram2d(R, Z, bins=(60, 100))
+    counts = np.ma.masked_equal(counts, 0)  # leave empty bins white
+    mesh = ax.pcolormesh(r_edges, z_edges, counts.T, cmap="Blues")
+    fig.colorbar(mesh, ax=ax, label="samples per bin")
+    r_b, z_b = miller_rz(p, 1.0, np.linspace(0, 2 * np.pi, 400))
+    ax.plot(r_b, z_b, color="black", lw=1, label="plasma boundary")
+    ax.set_aspect("equal")
+    ax.set(title="Birth positions (OpenMC)", xlabel="R [cm]", ylabel="Z [cm]")
+    ax.legend(loc="upper right", fontsize=8)
+
+    # (b) The model profiles that define the source.
+    ax = axes[0, 1]
+    x = np.linspace(0, 1, 400)
+    n_rel = (1 - x**2) ** p.alpha_n
+    T = temperature_keV(p, x)
+    s_rel = n_rel**2 * sigma_v_dt(T)
+    ax.plot(x, n_rel, color=OPENMC_COLOR, lw=2, label="n / n0")
+    ax.plot(x, T / p.T0_keV, color=REFERENCE_COLOR, lw=2, label="T / T0")
+    ax.plot(x, s_rel / s_rel.max(), color=THIRD_COLOR, lw=2,
+            label="emission n²<σv> (norm.)")
+    ax.set(title=f"Profiles: T0 = {p.T0_keV:.0f} keV, alpha_n = {p.alpha_n},"
+                 f" alpha_T = {p.alpha_T}", xlabel="rho", ylabel="relative")
+    ax.legend(fontsize=8)
+
+    # (c)-(e) Marginal distributions, OpenMC vs rejection sampler.
+    for ax, name, a, b in ((axes[0, 2], "rho", rho, rho_ref),
+                           (axes[1, 0], "R [cm]", R, R_ref),
+                           (axes[1, 1], "Z [cm]", Z, Z_ref)):
+        bins = np.linspace(min(a.min(), b.min()), max(a.max(), b.max()), 60)
+        ax.hist(b, bins=bins, density=True, histtype="stepfilled",
+                color=REFERENCE_COLOR, alpha=0.35,
+                label="rejection sampler (reference)")
+        ax.hist(a, bins=bins, density=True, histtype="step", lw=2,
+                color=OPENMC_COLOR, label="OpenMC mesh source")
+        ax.set(title=f"Distribution of {name.split()[0]}", xlabel=name,
+               ylabel="probability density")
+        ax.legend(fontsize=8)
+
+    # (f) Energy spectrum vs the Muir Gaussian.
+    ax = axes[1, 2]
+    sigma = np.sqrt(2 * E0_NEUTRON_EV * plasma.burn_T_keV * 1e3 / M_RAT_DT)
+    E_MeV = E / 1e6
+    ax.hist(E_MeV, bins=60, density=True, histtype="step", lw=2,
+            color=OPENMC_COLOR, label="OpenMC samples")
+    e = np.linspace(E_MeV.min(), E_MeV.max(), 300)
+    s_MeV = sigma / 1e6
+    ax.plot(e, np.exp(-0.5 * ((e - E0_NEUTRON_EV / 1e6) / s_MeV) ** 2)
+            / (s_MeV * np.sqrt(2 * np.pi)), color=REFERENCE_COLOR, lw=2,
+            label=f"Muir, kT = {plasma.burn_T_keV:.1f} keV")
+    ax.set(title="Birth energy", xlabel="E [MeV]",
+           ylabel="probability density [1/MeV]")
+    ax.legend(fontsize=8)
+
+    fig.suptitle(f"Source check: {len(R):,} neutrons sampled by OpenMC")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
     plt.close(fig)
