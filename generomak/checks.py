@@ -17,12 +17,20 @@ Source phase (samples drawn by OpenMC's own C++ sampler via openmc.lib):
      fraction of neutrons born outside the plasma.
   3. Angle: isotropic (mean direction ~ 0, <u_z^2> ~ 1/3).
 
+Run phase:
+    python -m generomak.checks convergence [--particles 1000,5000,25000]
+  The same model at increasing particle counts. Relative errors should fall
+  as 1/sqrt(N), so R * sqrt(N) and the figure of merit FOM = 1 / (R^2 T)
+  should stay roughly constant; the largest run should meet the acceptance
+  criteria in tallies.py.
+
 Nuclear data comes from OPENMC_CROSS_SECTIONS (see materials.py).
 """
 
 import argparse
 import contextlib
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +38,8 @@ import openmc
 import openmc.lib
 from scipy.stats import ks_2samp
 
+from . import tallies
+from .build import build_model
 from .geometry import Build, analytic_volumes, build_geometry, midplane_cells
 from .materials import configure_cross_sections, make_materials
 from .params import GeneromakParams
@@ -274,13 +284,50 @@ def run_source_checks(p: GeneromakParams, out: Path, n: int) -> bool:
     return ok
 
 
+# ---------------------------------------------------------------------------
+# Convergence of the first-wall flux tally
+# ---------------------------------------------------------------------------
+
+def run_convergence(p: GeneromakParams, out: Path, particles: list[int],
+                    batches: int) -> bool:
+    """Run the model at each particles-per-batch value and print a table of
+    relative errors. Returns True if the largest run is acceptable."""
+    configure_cross_sections()
+    gm = build_model(p, particles[0], batches)
+    print(f"{batches} batches each; R = relative error; "
+          "FOM = 1 / (R_total^2 T)")
+    print(f"{'neutrons':>10s}{'R_total':>9s}{'R_14MeV':>9s}{'R_worst95':>10s}"
+          f"{'R_tot*sqrtN':>12s}{'time[s]':>9s}{'FOM':>9s}  acceptable")
+    for n in particles:
+        gm.model.settings.particles = n
+        start = time.time()
+        statepoint = gm.model.run(cwd=out / f"n{n * batches}", output=False)
+        elapsed = time.time() - start
+        with openmc.StatePoint(statepoint) as sp:
+            spec = tallies.first_wall_spectrum(sp, p,
+                                               gm.volumes["first_wall"])
+        errs = tallies.error_summary(spec, E0_NEUTRON_EV)
+        total = n * batches
+        print(f"{total:10,d}{errs.total_rel_err:9.2%}{errs.peak_rel_err:9.2%}"
+              f"{errs.worst_main_rel_err:10.1%}"
+              f"{errs.total_rel_err * np.sqrt(total):12.2f}{elapsed:9.0f}"
+              f"{1 / (errs.total_rel_err**2 * elapsed):9.0f}  "
+              f"{'yes' if errs.acceptable else 'no'}")
+    return errs.acceptable
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("check", choices=["geometry", "source"])
+    parser.add_argument("check", choices=["geometry", "source",
+                                          "convergence"])
     parser.add_argument("--out", type=Path,
                         help="output folder (default outputs/<check>)")
     parser.add_argument("--volume-samples", type=int, default=20_000_000)
     parser.add_argument("--debug-particles", type=int, default=2_000)
+    parser.add_argument("--particles", default="1000,5000,25000",
+                        help="comma-separated particles per batch "
+                             "(convergence check)")
+    parser.add_argument("--batches", type=int, default=20)
     parser.add_argument("--samples", type=int, default=100_000,
                         help="source neutrons to sample (source check)")
     args = parser.parse_args()
@@ -289,8 +336,12 @@ def main():
     if args.check == "geometry":
         ok = run_geometry_checks(p, out, args.volume_samples,
                                  args.debug_particles)
-    else:
+    elif args.check == "source":
         ok = run_source_checks(p, out, args.samples)
+    else:
+        ok = run_convergence(p, out,
+                             [int(n) for n in args.particles.split(",")],
+                             args.batches)
     print(f"ALL {args.check.upper()} CHECKS PASSED" if ok
           else "SOME CHECKS FAILED")
     raise SystemExit(0 if ok else 1)

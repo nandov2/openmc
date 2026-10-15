@@ -17,7 +17,9 @@ Usage:
 
 import os
 
+import h5py
 import openmc
+import openmc.data
 
 from .params import GeneromakParams
 
@@ -41,6 +43,32 @@ def configure_cross_sections(path: str | None = None) -> str:
             "(FENDL-3.2 or ENDF/B-VIII.1).")
     openmc.config["cross_sections"] = path  # raises if the file is missing
     return path
+
+
+def check_photon_data(materials: dict[str, openmc.Material]) -> None:
+    """Raise ValueError if photon transport would crash on this library.
+
+    OpenMC 0.15.3-dev segfaults in Compton scattering (physics.cpp,
+    sample_photon_reaction: subshell_map_ is indexed without checking it
+    exists) when a photon file has no atomic-relaxation data. FENDL-3.2's
+    photon files lack it (no subshell binding energies); ENDF/B-VIII.1's
+    have it. Call this before any run with photon transport.
+    """
+    library = openmc.data.DataLibrary.from_xml(openmc.config["cross_sections"])
+    photon_files = {name: lib["path"] for lib in library.libraries
+                    if lib["type"] == "photon" for name in lib["materials"]}
+    elements = {openmc.data.zam(n)[0] for m in materials.values()
+                for n in m.get_nuclides()}
+    for z in sorted(elements):
+        symbol = openmc.data.ATOMIC_SYMBOL[z]
+        with h5py.File(photon_files[symbol]) as f:
+            shells = f[symbol]["subshells"]
+            first = shells[shells.attrs["designators"][0].decode()]
+            if "binding_energy" not in first.attrs:
+                raise ValueError(
+                    f"photon data for {symbol} has no atomic relaxation data;"
+                    " this OpenMC build crashes in Compton scattering with "
+                    "such data (FENDL-3.2). Use ENDF/B-VIII.1 for --heating.")
 
 
 # ---------------------------------------------------------------------------
