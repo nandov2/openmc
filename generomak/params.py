@@ -70,6 +70,10 @@ class PFCoil:
 # FLiBe cooling channel and Be multiplier, immersed in a FLiBe tank). Every
 # thickness below is a starting value to check against Sorbom et al., Fus. Eng.
 # Des. 100 (2015) 378 and Kuang et al., Fus. Eng. Des. 137 (2018) 221.
+# Exception, cited: inboard blanket 50 cm = Sorbom 2015 Eq. 8, the minimum
+# inboard blanket thickness (~0.5 m) needed to moderate and absorb neutrons.
+# Sorbom 2015 also notes ~26% of ARC's tritium is bred in the VV cooling
+# channel; its 2 cm width here is still an unchecked placeholder.
 DEFAULT_LAYERS = (
     Layer("scrape_off_layer", "void",        2.0,  5.0),
     Layer("first_wall",       "tungsten",    0.2,  0.2),
@@ -77,7 +81,7 @@ DEFAULT_LAYERS = (
     Layer("vv_cooling",       "flibe",       2.0,  2.0),
     Layer("multiplier",       "beryllium",   1.0,  1.0),
     Layer("vv_outer_wall",    "inconel718",  3.0,  3.0),
-    Layer("blanket",          "flibe",      40.0, 80.0),
+    Layer("blanket",          "flibe",      50.0, 80.0),
     Layer("blanket_tank",     "inconel718",  3.0,  3.0),
     Layer("shield",           "tih2",       25.0, 30.0),
     Layer("tf_gap",           "void",        2.0,  5.0),
@@ -128,9 +132,10 @@ class GeneromakParams:
     alpha_T: float = 1.0
 
     # --- Breeder -----------------------------------------------------------
-    # Li-6 atom percent in lithium. Default: natural abundance from OpenMC's
-    # bundled IUPAC table (7.589 at%).
-    li6_enrichment_pct: float = 100.0 * openmc.data.NATURAL_ABUNDANCE["Li6"]
+    # Li-6 atom percent in lithium. Default 90%: the enrichment ARC's TBR
+    # relies on (Sorbom 2015). Natural lithium is
+    # 100 * openmc.data.NATURAL_ABUNDANCE["Li6"] = 7.589%.
+    li6_enrichment_pct: float = 90.0
 
     # --- Radial build and coils ---------------------------------------------
     layers: tuple[Layer, ...] = DEFAULT_LAYERS
@@ -154,11 +159,6 @@ class GeneromakParams:
     def inboard_build(self) -> float:
         """Total radial thickness of all layers at the inboard midplane [cm]."""
         return sum(layer.t_inboard for layer in self.layers)
-
-    @property
-    def outboard_build(self) -> float:
-        """Total radial thickness of all layers at the outboard midplane [cm]."""
-        return sum(layer.t_outboard for layer in self.layers)
 
     @property
     def cs_outer_radius(self) -> float:
@@ -192,13 +192,6 @@ class GeneromakParams:
         because the 3.5 MeV alpha carries the rest of the energy.)
         """
         return self.P_fus_MW * 1.0e6 / (Q_DT_MEV * JOULE_PER_MEV)
-
-    def layer(self, name: str) -> Layer:
-        """Look up a layer by name (raises KeyError if absent)."""
-        for layer in self.layers:
-            if layer.name == name:
-                return layer
-        raise KeyError(f"no layer named {name!r}")
 
     # ----------------------------------------------------------------------
     # Validation

@@ -3,7 +3,14 @@
 Geometry plots use OpenMC's own plotter (`Universe.plot`), which runs the
 `openmc` executable in plot mode, so what you see is what the transport code
 sees: every pixel is colored by the material OpenMC finds at that point.
+
+Compare saved spectra (e.g. two nuclear data libraries) from the command line:
+    python -m generomak.plots \
+        FENDL-3.2=outputs/run_fendl/first_wall_spectrum.csv \
+        ENDF/B-VIII.1=outputs/run_endf/first_wall_spectrum.csv --out cmp.png
 """
+
+import argparse
 
 import matplotlib
 
@@ -16,6 +23,7 @@ from .geometry import Build, miller_rz
 from .params import GeneromakParams
 from .source import (E0_NEUTRON_EV, M_RAT_DT, PlasmaSource, sigma_v_dt,
                      temperature_keV)
+from .tallies import FluxSpectrum, load_spectrum_csv
 
 # Series colors for comparisons (same categorical order as materials).
 OPENMC_COLOR = "#2a78d6"     # blue: what OpenMC sampled
@@ -33,6 +41,8 @@ MATERIAL_COLORS = {
     "tungsten": "#008300",    # green
     "ss316l": "#6250d6",      # violet
     "copper": "#e34948",      # red
+    "pbli": "#7a5a3a",        # brown
+    "ss316l_cu": "#9b6fd1",   # light violet
 }
 
 
@@ -150,3 +160,68 @@ def plot_source_check(p: GeneromakParams, plasma: PlasmaSource,
     fig.tight_layout()
     fig.savefig(path, dpi=130)
     plt.close(fig)
+
+
+def plot_spectra(spectra: dict[str, FluxSpectrum], path: str,
+                 title: str) -> None:
+    """First-wall neutron spectrum: phi(E) and E*phi(E), one line per run.
+
+    Left: phi(E) per unit energy (spans many decades).
+    Right: E*phi(E), flux per unit lethargy: removes the 1/E slope of a
+    slowing-down spectrum, so the 14 MeV peak and the moderated tail sit on
+    a comparable scale. Both log-log; x starts at the lowest group with any
+    score. Shaded bands are +/- 1 sigma.
+    """
+    colors = (OPENMC_COLOR, REFERENCE_COLOR, THIRD_COLOR)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    scored = [s.energy_edges[:-1][s.flux > 0] for s in spectra.values()]
+    e_min = min(e.min() for e in scored) / 1e6
+    for ax, attr, ylabel in (
+            (axes[0], "per_unit_energy", "phi(E)  [n / cm² / s / eV]"),
+            (axes[1], "per_unit_lethargy", "E·phi(E)  [n / cm² / s]")):
+        y_positive = [getattr(s, attr)[s.flux > 0] for s in spectra.values()]
+        ax.set_ylim(0.5 * min(y.min() for y in y_positive),
+                    2.0 * max(y.max() for y in y_positive))
+        for (label, spec), color in zip(spectra.items(), colors):
+            y = getattr(spec, attr)
+            dy = y * np.where(spec.flux > 0, spec.rel_err, 0.0)
+            edges = spec.energy_edges / 1e6
+            ax.stairs(y, edges, color=color, lw=1.5,
+                      label=f"{label}: total {spec.total:.3e} n/cm²/s")
+            ax.stairs(y + dy, edges, baseline=y - dy, fill=True,
+                      color=color, alpha=0.25)
+        ax.axvline(E0_NEUTRON_EV / 1e6, color="0.4", ls="--", lw=1)
+        ax.annotate("14.08 MeV birth", (E0_NEUTRON_EV / 1e6, 0.97),
+                    xycoords=("data", "axes fraction"), ha="right",
+                    va="top", fontsize=8, color="0.3", rotation=90)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(e_min, 2e1)
+        ax.set_xlabel("Neutron energy E [MeV]")
+        ax.set_ylabel(ylabel)
+        ax.grid(True, which="major", alpha=0.3)
+    axes[0].set_title("Flux per unit energy")
+    axes[1].set_title("Flux per unit lethargy")
+    axes[1].legend(loc="upper left", fontsize=8)
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Overlay saved spectra")
+    parser.add_argument("spectra", nargs="+", help="LABEL=path/to/csv")
+    parser.add_argument("--out", default="outputs/spectrum_comparison.png")
+    parser.add_argument("--title", default="First-wall neutron flux spectrum")
+    args = parser.parse_args()
+    spectra = {}
+    for item in args.spectra:
+        label, path = item.split("=", 1)
+        spectra[label] = load_spectrum_csv(path)
+    plot_spectra(spectra, args.out, args.title)
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()

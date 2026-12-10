@@ -1,0 +1,18 @@
+{
+  "_comment": "Every convention/formula that differs in CFSPOPCON 9.0.0, switched to CFSPOPCON's choice. Device inputs (R, a, kappa, B, Ip, Zeff, profiles, ...) are NOT changed. See DIFFERENCES.md.",
+  "n_scaling": "volume",
+  "kappa_97l": "areal",
+  "ohmic_T": "avg",
+  "ohmic_model": "wesson_neo",
+  "synch_Ks": "cfspopcon",
+  "Rw": 0.8,
+  "rel_brems": true,
+  "subtract_rad": false,
+  "W_model": "product",
+  "limits_convention": "cfspopcon",
+  "beta_model": "cfspopcon",
+  "_geometry_comment": "outputs of CFSPOPCON's geometry formulas for R=1.32, a=0.47 with V forced to 10 m^3",
+  "kappa_a": 1.836242565048261,
+  "A_pol": 1.2743116071014968,
+  "S": 33.893
+}

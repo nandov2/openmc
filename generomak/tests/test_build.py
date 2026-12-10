@@ -75,3 +75,5 @@ def test_tiny_run_normalization(tmp_path):
     # phi = (tally / V) * S
     assert spec.total == pytest.approx(
         raw_total / gm.volumes["first_wall"] * p.neutron_rate)
+    # Physics sanity: 14 MeV peak plus a moderated tail.
+    assert tallies.spectrum_sanity(spec, 14.08e6).ok

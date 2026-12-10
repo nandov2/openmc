@@ -1,0 +1,2750 @@
+# ==========================================================================
+# FILE: generomak/__init__.py
+# ==========================================================================
+
+"""Generomak: a parameterized OpenMC model of a D-T tokamak fusion power plant."""
+
+
+# ==========================================================================
+# FILE: generomak/build.py
+# ==========================================================================
+
+"""Assemble the complete openmc.Model from GeneromakParams.
+
+    params -> materials -> geometry -> source -> settings + tallies -> Model
+
+Nuclear data must already be configured (materials.configure_cross_sections).
+"""
+
+from dataclasses import dataclass
+
+import openmc
+
+from .geometry import Build, analytic_volumes, build_geometry
+from .materials import check_photon_data, make_materials
+from .params import GeneromakParams
+from .source import PlasmaSource, build_source
+from .tallies import DEFAULT_GROUPS, make_tallies
+
+
+@dataclass
+class GeneromakModel:
+    model: openmc.Model
+    build: Build
+    plasma: PlasmaSource
+    volumes: dict[str, float]  # exact (Pappus) cell volumes [cm^3]
+
+
+def build_model(p: GeneromakParams, particles: int, batches: int,
+                groups: str = DEFAULT_GROUPS, tbr: bool = False,
+                heating: bool = False, seed: int = 1) -> GeneromakModel:
+    """Build the fixed-source model.
+
+    particles: neutrons per batch; batches: number of batches. OpenMC's
+    uncertainties come from the spread between batch results, so use at
+    least ~10 batches.
+    heating: also turns on photon transport (needed for correct heating).
+    """
+    materials = make_materials(p)
+    if heating:
+        check_photon_data(materials)  # fail early instead of a segfault
+    build = build_geometry(p, materials)
+    plasma = build_source(p)
+
+    settings = openmc.Settings()
+    settings.run_mode = "fixed source"
+    settings.particles = particles
+    settings.batches = batches
+    settings.source = plasma.source
+    settings.photon_transport = heating
+    settings.seed = seed
+    settings.output = {"tallies": False}  # results are read from statepoint
+
+    model = openmc.Model(geometry=build.geometry,
+                         materials=openmc.Materials(materials.values()),
+                         settings=settings,
+                         tallies=make_tallies(build, groups, tbr, heating))
+    return GeneromakModel(model, build, plasma, analytic_volumes(build, p))
+
+
+# ==========================================================================
+# FILE: generomak/checks.py
+# ==========================================================================
+
+"""Verification checks that run OpenMC itself.
+
+    python -m generomak.checks geometry [--out DIR]
+    python -m generomak.checks source   [--out DIR] [--samples N]
+
+Geometry phase:
+  1. RZ plot colored by material (plots.plot_geometry).
+  2. Layer order along the midplane, found with OpenMC's point search.
+  3. Overlap check: transport with `openmc --geometry-debug`, which tests at
+     every particle event whether the point is claimed by more than one cell.
+  4. Volumes: OpenMC stochastic volume calculation vs exact Pappus volumes.
+
+Source phase (samples drawn by OpenMC's own C++ sampler via openmc.lib):
+  1. Energy: mean ~ e0 and width ~ Muir sigma.
+  2. Space: R, Z and rho distributions match an independent Python
+     rejection sampler of the same emission density (two-sample KS test);
+     fraction of neutrons born outside the plasma.
+  3. Angle: isotropic (mean direction ~ 0, <u_z^2> ~ 1/3).
+
+Run phase:
+    python -m generomak.checks convergence [--particles 1000,5000,25000]
+  The same model at increasing particle counts. Relative errors should fall
+  as 1/sqrt(N), so R * sqrt(N) and the figure of merit FOM = 1 / (R^2 T)
+  should stay roughly constant; the largest run should meet the acceptance
+  criteria in tallies.py.
+
+Nuclear data comes from OPENMC_CROSS_SECTIONS (see materials.py).
+"""
+
+import argparse
+import contextlib
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+import openmc
+import openmc.lib
+from scipy.stats import ks_2samp
+
+from . import tallies
+from .build import build_model
+from .geometry import Build, analytic_volumes, build_geometry, midplane_cells
+from .materials import configure_cross_sections, make_materials
+from .params import GeneromakParams
+from .plots import plot_geometry, plot_source_check
+from .source import (E0_NEUTRON_EV, M_RAT_DT, PlasmaSource, build_source,
+                     emission_density, rho_of_rz, sigma_v_dt,
+                     temperature_keV)
+
+
+def _model(build: Build, materials, settings) -> openmc.Model:
+    return openmc.Model(geometry=build.geometry,
+                        materials=openmc.Materials(materials.values()),
+                        settings=settings)
+
+
+def check_layer_order(build: Build, p: GeneromakParams) -> list[str]:
+    """Cell names met walking outward along the inboard and outboard midplane,
+    sampled at the middle of each layer. Returns a list of mismatch messages
+    (empty if the order matches the layer table)."""
+    errors = []
+    n = p.n_boundary_points
+    for side, index in (("inboard", n // 2), ("outboard", 0)):
+        radii = [poly.points[index, 0] for poly in build.boundaries]
+        mids = 0.5 * (np.array(radii[:-1]) + np.array(radii[1:]))
+        found = midplane_cells(build, mids)
+        for layer, name in zip(p.layers, found):
+            if layer.name != name:
+                errors.append(f"{side}: expected {layer.name}, found {name}")
+    return errors
+
+
+def check_overlaps(build: Build, materials, workdir: Path,
+                   particles: int = 2_000) -> tuple[bool, str]:
+    """Run fixed-source transport with --geometry-debug.
+
+    The source here is a debugging tool, not physics: 14.1 MeV neutrons born
+    uniformly throughout the whole bounding cylinder (pdf ~ r makes it uniform
+    per unit volume), so particle events land in every cell, including the
+    coils and void. Returns (passed, tail of OpenMC's output).
+    """
+    settings = openmc.Settings()
+    settings.run_mode = "fixed source"
+    settings.particles = particles
+    settings.batches = 5
+    settings.source = openmc.IndependentSource(
+        space=openmc.stats.CylindricalIndependent(
+            r=openmc.stats.PowerLaw(0.0, build.r_max, 1),
+            phi=openmc.stats.Uniform(0.0, 2 * np.pi),
+            z=openmc.stats.Uniform(-build.z_max, build.z_max)),
+        energy=openmc.stats.Discrete([14.1e6], [1.0]),
+        angle=openmc.stats.Isotropic())
+    workdir.mkdir(parents=True, exist_ok=True)
+    _model(build, materials, settings).export_to_model_xml(workdir)
+    result = subprocess.run(["openmc", "--geometry-debug"], cwd=workdir,
+                            capture_output=True, text=True)
+    output = result.stdout + result.stderr
+    # OpenMC aborts with "Overlapping cells detected" on the first overlap.
+    # Also fail on particles that get lost (a hole in the geometry) or hit
+    # the event limit (stuck, e.g. bouncing between coincident surfaces).
+    bad = ("overlapping cells detected", "was lost",
+           "maximum number of events")
+    passed = (result.returncode == 0
+              and not any(b in output.lower() for b in bad))
+    return passed, "\n".join(output.strip().splitlines()[-15:])
+
+
+def stochastic_volumes(build: Build, materials, workdir: Path,
+                       samples: int = 20_000_000) -> dict[str, tuple]:
+    """OpenMC stochastic volume of every named cell except the outer void.
+    Returns {name: (mean, std_dev)} in cm^3."""
+    cells = [c for name, c in build.cells.items() if name != "void"]
+    lower_left = (-build.r_max, -build.r_max, -build.z_max)
+    upper_right = (build.r_max, build.r_max, build.z_max)
+    settings = openmc.Settings()
+    settings.volume_calculations = [
+        openmc.VolumeCalculation(cells, samples, lower_left, upper_right)]
+    workdir.mkdir(parents=True, exist_ok=True)
+    model = _model(build, materials, settings)
+    model.calculate_volumes(cwd=workdir, output=False, apply_volumes=False)
+    result = openmc.VolumeCalculation.from_hdf5(workdir / "volume_1.h5")
+    return {c.name: (result.volumes[c.id].n, result.volumes[c.id].s)
+            for c in cells}
+
+
+def run_geometry_checks(p: GeneromakParams, out: Path,
+                        volume_samples: int, debug_particles: int) -> bool:
+    """Run all geometry checks, print a report, return True if all pass."""
+    configure_cross_sections()
+    materials = make_materials(p)
+    build = build_geometry(p, materials)
+    out.mkdir(parents=True, exist_ok=True)
+    ok = True
+
+    plot_geometry(build, p, str(out / "geometry_rz.png"))
+    print(f"[plot] wrote {out / 'geometry_rz.png'}")
+
+    errors = check_layer_order(build, p)
+    print(f"[layer order] {'PASS' if not errors else 'FAIL'}")
+    for e in errors:
+        print("   ", e)
+    ok &= not errors
+
+    passed, tail = check_overlaps(build, materials, out / "overlap_debug",
+                                  debug_particles)
+    print(f"[overlaps] {'PASS' if passed else 'FAIL'} "
+          f"({debug_particles * 5} particles, --geometry-debug)")
+    print("    " + tail.replace("\n", "\n    "))
+    ok &= passed
+
+    exact = analytic_volumes(build, p)
+    stochastic = stochastic_volumes(build, materials, out / "volumes",
+                                    volume_samples)
+    print(f"[volumes] {volume_samples:.1e} samples; "
+          "flag if |stochastic - Pappus| > 3 sigma")
+    print(f"    {'cell':18s}{'Pappus [cm3]':>14s}{'stochastic':>14s}"
+          f"{'rel.err':>9s}{'z':>7s}")
+    for name, v_exact in exact.items():
+        mean, sigma = stochastic[name]
+        z = (mean - v_exact) / sigma if sigma > 0 else float("inf")
+        flag = "" if abs(z) <= 3 else "  <-- check"
+        ok &= abs(z) <= 3
+        print(f"    {name:18s}{v_exact:14.4e}{mean:14.4e}"
+              f"{sigma / mean:9.2%}{z:7.2f}{flag}")
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Source checks
+# ---------------------------------------------------------------------------
+
+def sample_source_sites(build: Build, materials, plasma: PlasmaSource,
+                        n: int, workdir: Path, seed: int = 1):
+    """Draw n source neutrons with OpenMC's own sampler (openmc.lib), i.e.
+    exactly the code path a transport run uses. Returns positions (n, 3) [cm],
+    directions (n, 3) and energies (n,) [eV]."""
+    settings = openmc.Settings()
+    settings.run_mode = "fixed source"
+    settings.particles = n
+    settings.batches = 1
+    settings.source = plasma.source
+    workdir.mkdir(parents=True, exist_ok=True)
+    _model(build, materials, settings).export_to_model_xml(workdir)
+    with contextlib.chdir(workdir):  # openmc.lib reads model.xml from cwd
+        openmc.lib.init(output=False)
+        sites = openmc.lib.sample_external_source(n, prn_seed=seed)
+        openmc.lib.finalize()
+    positions = np.array([s.r for s in sites])
+    directions = np.array([s.u for s in sites])
+    energies = np.array([s.E for s in sites])
+    return positions, directions, energies
+
+
+def rejection_sample(p: GeneromakParams, n: int, rng: np.random.Generator):
+    """Independent reference sampler (pure Python, no OpenMC mesh).
+
+    Propose points uniformly per unit volume in the box around the plasma
+    (R with pdf ~ R, Z uniform) and accept each with probability s / s_max,
+    where s is source.emission_density. Accepted points follow s exactly.
+    Returns arrays (R, Z) of length n.
+    """
+    # Peak emission, found on a fine 1D rho grid (it is on axis unless T0
+    # exceeds the ~65 keV peak of <sigma v>).
+    rho = np.linspace(0.0, 1.0, 2001)
+    s_max = ((1 - rho**2) ** (2 * p.alpha_n)
+             * sigma_v_dt(temperature_keV(p, rho))).max()
+    r1, r2 = p.R0 - p.a, p.R0 + p.a
+    h = p.kappa * p.a
+    R_acc, Z_acc = [], []
+    while sum(len(r) for r in R_acc) < n:
+        m = 4 * n
+        R = np.sqrt(rng.uniform(r1**2, r2**2, m))   # pdf ~ R
+        Z = rng.uniform(-h, h, m)
+        keep = rng.uniform(0.0, s_max, m) < emission_density(p, R, Z)
+        R_acc.append(R[keep])
+        Z_acc.append(Z[keep])
+    return np.concatenate(R_acc)[:n], np.concatenate(Z_acc)[:n]
+
+
+def run_source_checks(p: GeneromakParams, out: Path, n: int) -> bool:
+    """Sample the source, compare against expectations, print a report and
+    save a figure. Returns True if all checks pass."""
+    configure_cross_sections()
+    materials = make_materials(p)
+    build = build_geometry(p, materials)
+    plasma = build_source(p)
+    out.mkdir(parents=True, exist_ok=True)
+    ok = True
+
+    nr, nz = plasma.density.shape
+    print(f"[source] mesh {nr} x {nz} (R x Z); T0 = {p.T0_keV:.1f} keV; "
+          f"input <T> = {p.Ti_keV:.2f} keV, exact volume average on mesh = "
+          f"{plasma.volume_avg_T_keV:.2f} keV; burn-weighted T (Muir kT) = "
+          f"{plasma.burn_T_keV:.2f} keV")
+
+    pos, u, E = sample_source_sites(build, materials, plasma, n,
+                                    out / "sampling")
+    R = np.hypot(pos[:, 0], pos[:, 1])
+    Z = pos[:, 2]
+    rho = rho_of_rz(p, R, Z)
+
+    # Energy: Gaussian with mean e0 and the Muir sigma.
+    sigma = np.sqrt(2 * E0_NEUTRON_EV * plasma.burn_T_keV * 1e3 / M_RAT_DT)
+    z_mean = (E.mean() - E0_NEUTRON_EV) / (sigma / np.sqrt(n))
+    width_ratio = E.std() / sigma
+    passed = abs(z_mean) < 4 and abs(width_ratio - 1) < 0.02
+    ok &= passed
+    print(f"[energy] {'PASS' if passed else 'FAIL'}: mean "
+          f"{E.mean() / 1e6:.4f} MeV (expected {E0_NEUTRON_EV / 1e6:.4f}, "
+          f"{z_mean:+.1f} sigma); std {E.std() / 1e3:.1f} keV vs Muir "
+          f"{sigma / 1e3:.1f} keV; FWHM {2.3548 * E.std() / 1e3:.0f} keV")
+
+    # Space: compare with the independent rejection sampler.
+    R_ref, Z_ref = rejection_sample(p, n, np.random.default_rng(2))
+    rho_ref = rho_of_rz(p, R_ref, Z_ref)
+    print(f"[space] fraction born outside the plasma (rho >= 1): "
+          f"{np.mean(rho >= 1.0):.2e} (possible only in mesh elements that "
+          "straddle the edge, where emission is ~0)")
+    for name, a, b in (("R", R, R_ref), ("Z", Z, Z_ref),
+                       ("rho", rho, rho_ref)):
+        stat = ks_2samp(a, b)
+        passed = stat.pvalue > 1e-3
+        ok &= passed
+        print(f"[space] {name:3s} OpenMC vs rejection sampler: "
+              f"{'PASS' if passed else 'FAIL'} (KS D = {stat.statistic:.4f},"
+              f" p = {stat.pvalue:.3f}); means {a.mean():8.2f} vs "
+              f"{b.mean():8.2f}")
+
+    # Angle: isotropic -> each direction cosine has mean 0 (sd 1/sqrt(3n))
+    # and <u_z^2> = 1/3 (sd sqrt(4/45)/sqrt(n)).
+    z_dir = np.abs(u.mean(axis=0)) / np.sqrt(1 / (3 * n))
+    z_uz2 = abs((u[:, 2] ** 2).mean() - 1 / 3) / np.sqrt(4 / 45 / n)
+    passed = bool(np.all(z_dir < 4) and z_uz2 < 4)
+    ok &= passed
+    print(f"[angle] {'PASS' if passed else 'FAIL'}: mean u = "
+          f"{np.round(u.mean(axis=0), 4)}, <u_z^2> = "
+          f"{(u[:, 2] ** 2).mean():.4f} (isotropic: 0, 1/3)")
+
+    path = out / "source_check.png"
+    plot_source_check(p, plasma, R, Z, rho, E, R_ref, Z_ref, rho_ref,
+                      str(path))
+    print(f"[plot] wrote {path}")
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Convergence of the first-wall flux tally
+# ---------------------------------------------------------------------------
+
+def run_convergence(p: GeneromakParams, out: Path, particles: list[int],
+                    batches: int) -> bool:
+    """Run the model at each particles-per-batch value and print a table of
+    relative errors. Returns True if the largest run is acceptable."""
+    configure_cross_sections()
+    gm = build_model(p, particles[0], batches)
+    print(f"{batches} batches each; R = relative error; "
+          "FOM = 1 / (R_total^2 T)")
+    print(f"{'neutrons':>10s}{'R_total':>9s}{'R_14MeV':>9s}{'R_worst95':>10s}"
+          f"{'R_tot*sqrtN':>12s}{'time[s]':>9s}{'FOM':>9s}  acceptable")
+    for n in particles:
+        gm.model.settings.particles = n
+        start = time.time()
+        statepoint = gm.model.run(cwd=out / f"n{n * batches}", output=False)
+        elapsed = time.time() - start
+        with openmc.StatePoint(statepoint) as sp:
+            spec = tallies.first_wall_spectrum(sp, p,
+                                               gm.volumes["first_wall"])
+        errs = tallies.error_summary(spec, E0_NEUTRON_EV)
+        total = n * batches
+        print(f"{total:10,d}{errs.total_rel_err:9.2%}{errs.peak_rel_err:9.2%}"
+              f"{errs.worst_main_rel_err:10.1%}"
+              f"{errs.total_rel_err * np.sqrt(total):12.2f}{elapsed:9.0f}"
+              f"{1 / (errs.total_rel_err**2 * elapsed):9.0f}  "
+              f"{'yes' if errs.acceptable else 'no'}")
+    return errs.acceptable
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("check", choices=["geometry", "source",
+                                          "convergence"])
+    parser.add_argument("--out", type=Path,
+                        help="output folder (default outputs/<check>)")
+    parser.add_argument("--volume-samples", type=int, default=20_000_000)
+    parser.add_argument("--debug-particles", type=int, default=2_000)
+    parser.add_argument("--particles", default="1000,5000,25000",
+                        help="comma-separated particles per batch "
+                             "(convergence check)")
+    parser.add_argument("--batches", type=int, default=20)
+    parser.add_argument("--samples", type=int, default=100_000,
+                        help="source neutrons to sample (source check)")
+    args = parser.parse_args()
+    out = args.out or Path("outputs") / args.check
+    p = GeneromakParams()
+    if args.check == "geometry":
+        ok = run_geometry_checks(p, out, args.volume_samples,
+                                 args.debug_particles)
+    elif args.check == "source":
+        ok = run_source_checks(p, out, args.samples)
+    else:
+        ok = run_convergence(p, out,
+                             [int(n) for n in args.particles.split(",")],
+                             args.batches)
+    print(f"ALL {args.check.upper()} CHECKS PASSED" if ok
+          else "SOME CHECKS FAILED")
+    raise SystemExit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
+
+
+# ==========================================================================
+# FILE: generomak/geometry.py
+# ==========================================================================
+
+"""Axisymmetric (RZ) tokamak geometry built entirely from GeneromakParams.
+
+How the model is constructed
+----------------------------
+Every 2D shape here is drawn in the (R, Z) half-plane and revolved about the
+Z axis, so each cell is a full 3D toroidal (or cylindrical) shell.
+
+1. Plasma: the last closed flux surface is a Miller D-shape, discretized into
+   an `openmc.model.Polygon` with basis="rz" (in RZ basis each polygon edge
+   becomes a cone/cylinder/plane, i.e. an exact surface of revolution).
+2. Layers: each layer's outer boundary is the previous boundary pushed outward
+   with `Polygon.offset`, which takes one distance per vertex. The distance
+   blends from t_inboard (inboard midplane) to t_outboard (outboard midplane),
+   so inboard and outboard thicknesses can differ. Changing one thickness
+   moves every boundary outside it.
+3. CS and PF coils: rectangular rings in RZ, i.e. bounded by ZCylinders and
+   ZPlanes.
+4. Everything sits inside a vacuum-boundary cylinder; leftover space is void.
+
+Omitted on purpose (README limitations): ports, divertor, TF coil toroidal
+discreteness (the TF is a smeared axisymmetric shell).
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+import openmc
+from openmc.model import Polygon
+
+from .materials import VOID
+from .params import GeneromakParams
+
+# Clearance between the outermost component and the vacuum boundary [cm].
+BOUNDARY_MARGIN = 20.0
+
+
+# ---------------------------------------------------------------------------
+# Plasma shape
+# ---------------------------------------------------------------------------
+
+def boundary_theta(p: GeneromakParams) -> np.ndarray:
+    """Poloidal angles of the plasma-boundary vertices. theta = 0 is the
+    outboard midplane, theta = pi the inboard midplane (both included because
+    n_boundary_points is even)."""
+    return np.linspace(0.0, 2.0 * np.pi, p.n_boundary_points, endpoint=False)
+
+
+def miller_rz(p: GeneromakParams, rho, theta):
+    """Miller flux surface of normalized minor radius rho.
+
+        R = R0 + rho a cos(theta + arcsin(delta) sin(theta))
+        Z = kappa rho a sin(theta)
+
+    Miller et al., Phys. Plasmas 5, 973 (1998), Eq. 36, with no Shafranov shift
+    and the same kappa, delta on every surface. The arcsin(delta) form makes
+    delta the true triangularity: the top of the plasma sits exactly at
+    R = R0 - delta a. (Writing delta instead of arcsin(delta) is a common
+    approximation; it differs by < 0.5% of a at delta = 0.3.)
+    rho = 1 is the plasma boundary; source.py uses rho < 1.
+    """
+    x = np.arcsin(p.delta)
+    r = p.R0 + rho * p.a * np.cos(theta + x * np.sin(theta))
+    z = p.kappa * rho * p.a * np.sin(theta)
+    return r, z
+
+
+def offset_distances(theta: np.ndarray, t_inboard: float, t_outboard: float):
+    """Per-vertex offset distance for one layer.
+
+    Weight w = (1 + cos theta) / 2 is 1 at the outboard midplane and 0 at the
+    inboard midplane, so the distance equals t_outboard / t_inboard exactly
+    there and blends smoothly in between (the top/bottom get the average).
+    ASSUMPTION: this smooth cosine blend is a modelling choice; real builds
+    change thickness more abruptly.
+    """
+    w = 0.5 * (1.0 + np.cos(theta))
+    return t_inboard + (t_outboard - t_inboard) * w
+
+
+# ---------------------------------------------------------------------------
+# Building blocks
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Ring:
+    """A rectangular ring in RZ (a coil): r, z is the rectangle center."""
+    r: float
+    z: float
+    dr: float
+    dz: float
+
+    def region(self) -> openmc.Region:
+        """OpenMC region bounded by two ZCylinders and two ZPlanes."""
+        inner = openmc.ZCylinder(r=self.r - self.dr / 2)
+        outer = openmc.ZCylinder(r=self.r + self.dr / 2)
+        bottom = openmc.ZPlane(z0=self.z - self.dz / 2)
+        top = openmc.ZPlane(z0=self.z + self.dz / 2)
+        return +inner & -outer & +bottom & -top
+
+    def corners(self) -> np.ndarray:
+        """The four (R, Z) corners."""
+        return np.array([[self.r + sr * self.dr / 2, self.z + sz * self.dz / 2]
+                         for sr in (-1, 1) for sz in (-1, 1)])
+
+    def contains(self, r: float, z: float) -> bool:
+        """True if (r, z) lies strictly inside the rectangle."""
+        return abs(r - self.r) < self.dr / 2 and abs(z - self.z) < self.dz / 2
+
+    def overlaps(self, other: "Ring") -> bool:
+        """True if two rectangles overlap (axis-aligned box test)."""
+        return (abs(self.r - other.r) < (self.dr + other.dr) / 2
+                and abs(self.z - other.z) < (self.dz + other.dz) / 2)
+
+    @property
+    def volume(self) -> float:
+        """Exact volume of the revolved rectangle: 2 pi r dr dz."""
+        return 2.0 * np.pi * self.r * self.dr * self.dz
+
+
+@dataclass
+class Build:
+    """Everything downstream modules need from the geometry."""
+    geometry: openmc.Geometry
+    cells: dict[str, openmc.Cell]   # by name: plasma, each layer, cs, PF coils, void
+    boundaries: list[Polygon]       # [0] plasma edge, [i+1] outer edge of layer i
+    rings: dict[str, Ring]          # CS and PF coils by name
+    r_max: float                    # vacuum-boundary radius [cm]
+    z_max: float                    # vacuum-boundary half-height [cm]
+
+
+# ---------------------------------------------------------------------------
+# Assembly
+# ---------------------------------------------------------------------------
+
+def build_geometry(p: GeneromakParams,
+                   materials: dict[str, openmc.Material]) -> Build:
+    """Construct all cells from the parameter set and the material dict."""
+
+    def fill(key: str):
+        return None if key == VOID else materials[key]
+
+    # 1. Plasma boundary polygon.
+    theta = boundary_theta(p)
+    plasma_points = np.column_stack(miller_rz(p, 1.0, theta))
+    plasma_edge = Polygon(plasma_points, basis="rz")
+    # Polygon reverses clockwise input. Our vertices go counter-clockwise, so
+    # the order is kept, and vertex k keeps angle theta[k] through every
+    # offset below. Fail loudly if that ever stops being true.
+    if not np.allclose(plasma_edge.points, plasma_points):
+        raise RuntimeError("Polygon reordered the plasma-boundary vertices")
+
+    # 2. Successive outward offsets, one per layer.
+    boundaries = [plasma_edge]
+    for layer in p.layers:
+        d = offset_distances(theta, layer.t_inboard, layer.t_outboard)
+        boundaries.append(boundaries[-1].offset(d))
+
+    cells = {"plasma": openmc.Cell(name="plasma", region=-plasma_edge)}
+    for layer, inner, outer in zip(p.layers, boundaries[:-1], boundaries[1:]):
+        cells[layer.name] = openmc.Cell(
+            name=layer.name, fill=fill(layer.material),
+            region=+inner & -outer)
+
+    # 3. Coils. The CS is a ring centered on z = 0.
+    rings = {"cs": Ring(r=0.5 * (p.cs_inner_radius + p.cs_outer_radius), z=0.0,
+                        dr=p.cs_thickness, dz=2.0 * p.cs_half_height)}
+    for coil in p.pf_coils:
+        rings[coil.name] = Ring(coil.r, coil.z, coil.dr, coil.dz)
+    _check_coil_clearance(rings, boundaries[-1])
+
+    ring_regions = {}
+    for name, ring in rings.items():
+        ring_regions[name] = ring.region()
+        cells[name] = openmc.Cell(name=name, fill=materials["magnet"],
+                                  region=ring_regions[name])
+
+    # 4. Vacuum boundary enclosing everything, and the void that fills the
+    # rest (CS bore, gaps between coils and TF shell).
+    outer_points = boundaries[-1].points
+    corners = np.vstack([ring.corners() for ring in rings.values()])
+    r_max = max(outer_points[:, 0].max(), corners[:, 0].max()) + BOUNDARY_MARGIN
+    z_max = max(np.abs(outer_points[:, 1]).max(),
+                np.abs(corners[:, 1]).max()) + BOUNDARY_MARGIN
+    wall = openmc.ZCylinder(r=r_max, boundary_type="vacuum")
+    floor = openmc.ZPlane(z0=-z_max, boundary_type="vacuum")
+    ceiling = openmc.ZPlane(z0=z_max, boundary_type="vacuum")
+
+    void_region = -wall & +floor & -ceiling & +boundaries[-1]
+    for region in ring_regions.values():
+        void_region &= ~region
+    cells["void"] = openmc.Cell(name="void", region=void_region)
+
+    # merge_surfaces: coils that share an edge (e.g. the upper and lower PF
+    # coil of a mirrored pair share their inner and outer ZCylinders) would
+    # otherwise create two coincident surfaces; a particle reaching them can
+    # cross back and forth forever. OpenMC merges duplicates at export.
+    geometry = openmc.Geometry(list(cells.values()), merge_surfaces=True)
+    return Build(geometry, cells, boundaries, rings, r_max, z_max)
+
+
+def _check_coil_clearance(rings: dict[str, Ring], tf_outer: Polygon) -> None:
+    """Raise ValueError if any coil overlaps the layered torus or another coil.
+
+    The outermost boundary polygon is convex (it is an offset of a convex
+    D-shape), so two convex shapes overlap only if a corner of one lies inside
+    the other; with ~100 polygon vertices, testing polygon vertices against the
+    rectangle and rectangle corners against the polygon covers it. --geometry-
+    debug in checks.py is the independent test.
+    """
+    torus = -tf_outer
+    for name, ring in rings.items():
+        if (any((r, 0.0, z) in torus for r, z in ring.corners())
+                or any(ring.contains(r, z) for r, z in tf_outer.points)):
+            raise ValueError(f"coil {name!r} overlaps the TF shell; "
+                             "move it or thin the radial build")
+    names = list(rings)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if rings[a].overlaps(rings[b]):
+                raise ValueError(f"coils {a!r} and {b!r} overlap")
+
+
+# ---------------------------------------------------------------------------
+# Analytic volumes (Pappus)
+# ---------------------------------------------------------------------------
+
+def revolved_polygon_volume(points: np.ndarray) -> float:
+    """Volume swept by revolving a closed RZ polygon about the Z axis.
+
+    Pappus's centroid theorem: V = 2 pi * R_centroid * Area. Area and centroid
+    come from the shoelace formula, which is exact for a polygon, so this is
+    the exact volume of the polygonal cell OpenMC actually tracks through.
+    Points must be counter-clockwise (Polygon guarantees this).
+    """
+    r, z = points[:, 0], points[:, 1]
+    r_next, z_next = np.roll(r, -1), np.roll(z, -1)
+    cross = r * z_next - r_next * z
+    area = 0.5 * cross.sum()
+    r_centroid = ((r + r_next) * cross).sum() / (6.0 * area)
+    return 2.0 * np.pi * r_centroid * area
+
+
+def analytic_volumes(build: Build, p: GeneromakParams) -> dict[str, float]:
+    """Exact volume [cm^3] of every cell except the outer void."""
+    shell_volumes = [revolved_polygon_volume(b.points) for b in build.boundaries]
+    volumes = {"plasma": shell_volumes[0]}
+    for i, layer in enumerate(p.layers):
+        volumes[layer.name] = shell_volumes[i + 1] - shell_volumes[i]
+    for name, ring in build.rings.items():
+        volumes[name] = ring.volume
+    return volumes
+
+
+# ---------------------------------------------------------------------------
+# Layer-order check
+# ---------------------------------------------------------------------------
+
+def midplane_cells(build: Build, r_values) -> list[str]:
+    """Name of the cell found at each radius along the z = 0 midplane.
+    Uses OpenMC's own point search, so it checks the real cell regions."""
+    return [build.geometry.find((r, 0.0, 0.0))[-1].name for r in r_values]
+
+
+# ==========================================================================
+# FILE: generomak/materials.py
+# ==========================================================================
+
+"""Material factory for the Generomak model.
+
+Every composition is cited. Unless noted otherwise, compositions and densities
+are from the PNNL "Compendium of Material Composition Data for Radiation
+Transport Modeling", PNNL-15870 Rev. 1 (2011); the material number is given
+next to each entry. Anything that is a modelling choice rather than a cited
+value is marked ASSUMPTION.
+
+No S(alpha,beta) thermal-scattering tables are attached (FENDL-3.2 ships none,
+and hydrogen bound in TiH2 has no table in either library), so all nuclides
+are treated as a free gas. ASSUMPTION: acceptable for a fast fusion spectrum.
+
+Usage:
+    configure_cross_sections()          # before building materials
+    mats = make_materials(params)       # {"flibe": Material, ...}
+"""
+
+import os
+
+import h5py
+import openmc
+import openmc.data
+
+from .params import GeneromakParams
+
+# ---------------------------------------------------------------------------
+# Nuclear data
+# ---------------------------------------------------------------------------
+
+def configure_cross_sections(path: str | None = None) -> str:
+    """Point OpenMC at a cross_sections.xml and return the path used.
+
+    Priority: the explicit `path` argument, then the OPENMC_CROSS_SECTIONS
+    environment variable. Nothing is hard-coded. This must run before materials
+    are built, because `Material.add_element` checks the library to decide
+    which natural isotopes it can expand an element into.
+    """
+    path = path or os.environ.get("OPENMC_CROSS_SECTIONS")
+    if not path:
+        raise ValueError(
+            "No nuclear data configured: pass a cross_sections.xml path or "
+            "set the OPENMC_CROSS_SECTIONS environment variable "
+            "(FENDL-3.2 or ENDF/B-VIII.1).")
+    openmc.config["cross_sections"] = path  # raises if the file is missing
+    return path
+
+
+def check_photon_data(materials: dict[str, openmc.Material]) -> None:
+    """Raise ValueError if photon transport would crash on this library.
+
+    OpenMC 0.15.3-dev segfaults in Compton scattering (physics.cpp,
+    sample_photon_reaction: subshell_map_ is indexed without checking it
+    exists) when a photon file has no atomic-relaxation data. FENDL-3.2's
+    photon files lack it (no subshell binding energies); ENDF/B-VIII.1's
+    have it. Call this before any run with photon transport.
+    """
+    library = openmc.data.DataLibrary.from_xml(openmc.config["cross_sections"])
+    photon_files = {name: lib["path"] for lib in library.libraries
+                    if lib["type"] == "photon" for name in lib["materials"]}
+    elements = {openmc.data.zam(n)[0] for m in materials.values()
+                for n in m.get_nuclides()}
+    for z in sorted(elements):
+        symbol = openmc.data.ATOMIC_SYMBOL[z]
+        with h5py.File(photon_files[symbol]) as f:
+            shells = f[symbol]["subshells"]
+            first = shells[shells.attrs["designators"][0].decode()]
+            if "binding_energy" not in first.attrs:
+                raise ValueError(
+                    f"photon data for {symbol} has no atomic relaxation data;"
+                    " this OpenMC build crashes in Compton scattering with "
+                    "such data (FENDL-3.2). Use ENDF/B-VIII.1 for --heating.")
+
+
+# ---------------------------------------------------------------------------
+# Cited compositions (element: weight fraction)
+# ---------------------------------------------------------------------------
+
+# PNNL-15870 #156, Inconel-718, density 8.19 g/cm3 (from MatWeb).
+INCONEL718_WT = {
+    "B": 0.000050, "C": 0.000730, "Al": 0.005000, "Si": 0.003180,
+    "P": 0.000140, "S": 0.000140, "Ti": 0.009000, "Cr": 0.190000,
+    "Mn": 0.003180, "Fe": 0.170000, "Ni": 0.525000, "Co": 0.009100,
+    "Cu": 0.002730, "Nb": 0.051250, "Mo": 0.030500,
+}
+INCONEL718_DENSITY = 8.19
+
+# PNNL-15870 #301, Steel, Stainless 316L, density 8.00 g/cm3.
+SS316L_WT = {
+    "C": 0.000300, "Si": 0.010000, "P": 0.000450, "S": 0.000300,
+    "Cr": 0.170000, "Mn": 0.020000, "Fe": 0.653950, "Ni": 0.120000,
+    "Mo": 0.025000,
+}
+SS316L_DENSITY = 8.00
+
+
+def _from_weight_fractions(name: str, fractions: dict, density: float):
+    """Build a material from {element: weight fraction} and a density."""
+    mat = openmc.Material(name=name)
+    for element, fraction in fractions.items():
+        mat.add_element(element, fraction, "wo")
+    mat.set_density("g/cm3", density)
+    return mat
+
+
+# ---------------------------------------------------------------------------
+# Individual materials. Each builder takes the parameter set so that
+# parameter-dependent materials (FLiBe enrichment) share one signature.
+# ---------------------------------------------------------------------------
+
+def _tungsten(p: GeneromakParams) -> openmc.Material:
+    """First-wall armor. PNNL-15870 #331: pure W, 19.3 g/cm3."""
+    mat = openmc.Material(name="tungsten")
+    mat.add_element("W", 1.0)
+    mat.set_density("g/cm3", 19.3)
+    return mat
+
+
+def _beryllium(p: GeneromakParams) -> openmc.Material:
+    """Neutron multiplier via Be-9(n,2n). PNNL-15870 #24: 1.848 g/cm3."""
+    mat = openmc.Material(name="beryllium")
+    mat.add_element("Be", 1.0)
+    mat.set_density("g/cm3", 1.848)
+    return mat
+
+
+def _inconel718(p: GeneromakParams) -> openmc.Material:
+    """Vacuum-vessel and tank structure (the ARC choice)."""
+    return _from_weight_fractions("inconel718", INCONEL718_WT,
+                                  INCONEL718_DENSITY)
+
+
+def _ss316l(p: GeneromakParams) -> openmc.Material:
+    """Magnet structural steel."""
+    return _from_weight_fractions("ss316l", SS316L_WT, SS316L_DENSITY)
+
+
+def _copper(p: GeneromakParams) -> openmc.Material:
+    """Magnet stabilizer. PNNL-15870 #102: pure Cu, 8.96 g/cm3."""
+    mat = openmc.Material(name="copper")
+    mat.add_element("Cu", 1.0)
+    mat.set_density("g/cm3", 8.96)
+    return mat
+
+
+def _tih2(p: GeneromakParams) -> openmc.Material:
+    """Neutron shield. PNNL-15870 #327: TiH2, 3.75 g/cm3.
+    ASSUMPTION: TiH2 as the shield material (hydrogen moderates, Ti absorbs);
+    check against the ARC shield design."""
+    mat = openmc.Material(name="tih2")
+    mat.add_element("Ti", 1.0, "ao")
+    mat.add_element("H", 2.0, "ao")
+    mat.set_density("g/cm3", 3.75)
+    return mat
+
+
+# FLiBe density correlation rho = 2413 - 0.4884 T  [kg/m3, T in K]
+# (Janz; recommended in Romatoski & Hu, Ann. Nucl. Energy 109 (2017) 635).
+# ASSUMPTION: blanket salt at 900 K (ARC-like operating range).
+FLIBE_TEMPERATURE_K = 900.0
+
+
+def flibe_density(temperature_k: float) -> float:
+    """FLiBe density in g/cm3 at the given temperature."""
+    return (2413.0 - 0.4884 * temperature_k) / 1000.0
+
+
+def _flibe(p: GeneromakParams) -> openmc.Material:
+    """Tritium-breeding molten salt 2LiF-BeF2 = Li2BeF4 (atom ratio 2:1:4).
+    Lithium is enriched in Li-6 to `p.li6_enrichment_pct` atom percent; the
+    Li-6(n,t) reaction is the main tritium producer."""
+    mat = openmc.Material(name="flibe")
+    mat.add_element("Li", 2.0, "ao",
+                    enrichment=p.li6_enrichment_pct,
+                    enrichment_target="Li6",
+                    enrichment_type="ao")
+    mat.add_element("Be", 1.0, "ao")
+    mat.add_element("F", 4.0, "ao")
+    mat.set_density("g/cm3", flibe_density(FLIBE_TEMPERATURE_K))
+    return mat
+
+
+# Pb-17Li eutectic density rho = 10520.35 - 1.19051 T  [kg/m3, T in K]
+# (Mas de les Valls et al., J. Nucl. Mater. 376 (2008) 353, recommended
+# correlation). ASSUMPTION: liquid metal at 773 K (500 C), a typical
+# blanket operating point (melting point ~508 K).
+PBLI_TEMPERATURE_K = 773.0
+PBLI_LI_ATOM_PCT = 17.0  # eutectic: Pb-17 at% Li
+
+
+def pbli_density(temperature_k: float) -> float:
+    """Pb-17Li density in g/cm3 at the given temperature."""
+    return (10520.35 - 1.19051 * temperature_k) / 1000.0
+
+
+def _pbli(p: GeneromakParams) -> openmc.Material:
+    """Lead-lithium eutectic breeder, Pb-17Li (17 at% Li, 83 at% Pb).
+    Pb multiplies neutrons via Pb(n,2n); lithium is enriched in Li-6 to
+    `p.li6_enrichment_pct`, the same parameter as FLiBe."""
+    mat = openmc.Material(name="pbli")
+    mat.add_element("Pb", 100.0 - PBLI_LI_ATOM_PCT, "ao")
+    mat.add_element("Li", PBLI_LI_ATOM_PCT, "ao",
+                    enrichment=p.li6_enrichment_pct,
+                    enrichment_target="Li6",
+                    enrichment_type="ao")
+    mat.set_density("g/cm3", pbli_density(PBLI_TEMPERATURE_K))
+    return mat
+
+
+# ASSUMPTION: superconducting-magnet winding packs (TF, CS, PF) are smeared
+# into one homogeneous mixture by volume. The remaining 20% is cryogenic
+# helium and insulation, modelled as void. REBCO tape layers are neglected.
+MAGNET_VOLUME_FRACTIONS = {"ss316l": 0.50, "copper": 0.30}
+
+
+def _magnet(p: GeneromakParams) -> openmc.Material:
+    """Smeared magnet winding pack (OpenMC warns about the void fraction;
+    that is intended)."""
+    components = [_ss316l(p), _copper(p)]
+    fractions = [MAGNET_VOLUME_FRACTIONS[m.name] for m in components]
+    return openmc.Material.mix_materials(components, fractions, "vo",
+                                         name="magnet")
+
+
+def _ss316l_cu(p: GeneromakParams) -> openmc.Material:
+    """TF variant for the assignment's heat-load comparison: 50% SS316L,
+    50% Cu by volume, no void."""
+    return openmc.Material.mix_materials([_ss316l(p), _copper(p)],
+                                         [0.5, 0.5], "vo", name="ss316l_cu")
+
+
+# Registry: material key (used in the layer table) -> builder.
+# "void" is not here: void regions get fill=None in geometry.py.
+_BUILDERS = {
+    "tungsten": _tungsten,
+    "beryllium": _beryllium,
+    "inconel718": _inconel718,
+    "ss316l": _ss316l,
+    "copper": _copper,
+    "tih2": _tih2,
+    "flibe": _flibe,
+    "pbli": _pbli,
+    "magnet": _magnet,
+    "ss316l_cu": _ss316l_cu,
+}
+VOID = "void"
+MATERIAL_KEYS = frozenset(_BUILDERS) | {VOID}
+
+
+def make_materials(p: GeneromakParams) -> dict[str, openmc.Material]:
+    """Build every material the model uses, keyed by name.
+
+    Included: the materials named in the layer table, plus "magnet" for the
+    CS and PF coils. Only used materials are built, so OpenMC loads no
+    unnecessary nuclear data. Raises ValueError for an unknown material key.
+    """
+    needed = {layer.material for layer in p.layers} | {"magnet"}
+    unknown = needed - MATERIAL_KEYS
+    if unknown:
+        raise ValueError(f"unknown material(s) {sorted(unknown)}; "
+                         f"choose from {sorted(MATERIAL_KEYS)}")
+    return {key: _BUILDERS[key](p) for key in sorted(needed - {VOID})}
+
+
+# ==========================================================================
+# FILE: generomak/params.py
+# ==========================================================================
+
+"""Single source of truth for every Generomak input.
+
+All lengths are in cm (OpenMC's native unit). Every other module reads its
+numbers from a `GeneromakParams` instance, so changing one field here moves
+everything downstream (geometry, source, normalization, volumes, plots).
+
+Design:
+  * `GeneromakParams` is a frozen dataclass: inputs cannot be mutated after
+    construction, so a model can never silently disagree with its parameters.
+    Use `dataclasses.replace(p, kappa=1.7)` to make a variant.
+  * Quantities derived from inputs (minor radius, central-solenoid bore,
+    neutron source rate, ...) are read-only properties, never stored copies.
+  * `__post_init__` validates the inputs and raises ValueError on anything
+    unphysical or geometrically impossible.
+"""
+
+from dataclasses import dataclass
+
+import openmc.data
+
+# ---------------------------------------------------------------------------
+# Physical constants
+# ---------------------------------------------------------------------------
+
+# Atomic mass unit -> MeV (CODATA 2018 recommended value).
+MEV_PER_AMU = 931.49410242
+JOULE_PER_MEV = 1.0e6 * openmc.data.JOULE_PER_EV
+
+# D + T -> He4 + n. Q is the mass defect. Atomic masses come from the AME
+# tables bundled with OpenMC (electron masses cancel: 2 electrons on each side).
+Q_DT_MEV = MEV_PER_AMU * (
+    openmc.data.atomic_mass("H2")
+    + openmc.data.atomic_mass("H3")
+    - openmc.data.atomic_mass("He4")
+    - openmc.data.NEUTRON_MASS
+)  # ~17.59 MeV
+
+
+# ---------------------------------------------------------------------------
+# Building blocks of the radial build
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Layer:
+    """One shell of the toroidal radial build, outside the plasma.
+
+    Layers are listed inside-out. Each layer's outer boundary is the previous
+    boundary offset outward by (t_inboard at the inboard midplane, t_outboard
+    at the outboard midplane), so changing one thickness shifts every layer
+    beyond it. `material` is a key understood by materials.py ("void" = empty).
+    """
+    name: str
+    material: str
+    t_inboard: float   # cm, thickness at the inboard midplane (R < R0)
+    t_outboard: float  # cm, thickness at the outboard midplane (R > R0)
+
+
+@dataclass(frozen=True)
+class PFCoil:
+    """Axisymmetric poloidal-field coil: a rectangular ring in the RZ plane.
+    The whole winding pack is smeared into one homogeneous material."""
+    name: str
+    r: float   # cm, radius of the rectangle center
+    z: float   # cm, height of the rectangle center
+    dr: float  # cm, radial width
+    dz: float  # cm, vertical height
+
+
+# ASSUMPTION: an ARC-style radial build (double-walled vacuum vessel with a
+# FLiBe cooling channel and Be multiplier, immersed in a FLiBe tank). Every
+# thickness below is a starting value to check against Sorbom et al., Fus. Eng.
+# Des. 100 (2015) 378 and Kuang et al., Fus. Eng. Des. 137 (2018) 221.
+# Exception, cited: inboard blanket 50 cm = Sorbom 2015 Eq. 8, the minimum
+# inboard blanket thickness (~0.5 m) needed to moderate and absorb neutrons.
+# Sorbom 2015 also notes ~26% of ARC's tritium is bred in the VV cooling
+# channel; its 2 cm width here is still an unchecked placeholder.
+DEFAULT_LAYERS = (
+    Layer("scrape_off_layer", "void",        2.0,  5.0),
+    Layer("first_wall",       "tungsten",    0.2,  0.2),
+    Layer("vv_inner_wall",    "inconel718",  1.0,  1.0),
+    Layer("vv_cooling",       "flibe",       2.0,  2.0),
+    Layer("multiplier",       "beryllium",   1.0,  1.0),
+    Layer("vv_outer_wall",    "inconel718",  3.0,  3.0),
+    Layer("blanket",          "flibe",      50.0, 80.0),
+    Layer("blanket_tank",     "inconel718",  3.0,  3.0),
+    Layer("shield",           "tih2",       25.0, 30.0),
+    Layer("tf_gap",           "void",        2.0,  5.0),
+    Layer("tf_coil",          "magnet",     45.0, 45.0),
+)
+
+# ASSUMPTION: PF coil positions and sizes are placeholders, chosen to sit
+# outside the default TF shell. They are checked for overlaps in the geometry
+# phase and should be compared against a published ARC coil set.
+DEFAULT_PF_COILS = (
+    PFCoil("pf1_upper", 150.0,  420.0, 40.0, 40.0),
+    PFCoil("pf1_lower", 150.0, -420.0, 40.0, 40.0),
+    PFCoil("pf2_upper", 450.0,  440.0, 40.0, 40.0),
+    PFCoil("pf2_lower", 450.0, -440.0, 40.0, 40.0),
+    PFCoil("pf3_upper", 680.0,  250.0, 40.0, 40.0),
+    PFCoil("pf3_lower", 680.0, -250.0, 40.0, 40.0),
+)
+
+
+# ---------------------------------------------------------------------------
+# The parameter set
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class GeneromakParams:
+    # --- Plasma shape (Miller parametrization, used by geometry.py) --------
+    # Starting values are ARC-like (Sorbom 2015, Table 1). Check them against
+    # the published reference before quoting results.
+    R0: float = 330.0     # cm, major radius
+    A: float = 2.92       # aspect ratio R0/a  (ARC: a = 1.13 m)
+    kappa: float = 1.84   # elongation (tall plasma: kappa > 1)
+    delta: float = 0.3    # triangularity
+    # Vertices of the plasma-boundary polygon (every layer reuses the count).
+    # 64 vertices: max chord deviation from the smooth Miller curve ~0.13 cm
+    # (sagitta L^2 / 8 r with edge L ~ 11 cm, curvature radius r ~ a). More
+    # vertices slow both model construction (OpenMC's Polygon checks for
+    # self-intersection in O(n^2) Python) and particle tracking.
+    n_boundary_points: int = 64
+
+    # --- Plasma physics (used by source.py) --------------------------------
+    P_fus_MW: float = 525.0  # total D-T fusion power (ARC: 525 MW)
+    # ASSUMPTION: volume-averaged ion temperature for an ARC-like plasma.
+    Ti_keV: float = 14.0
+    # Profile shapes n, T ~ (1 - rho^2)^alpha. Same convention and default
+    # values as the course POPCON script (s906_popcon.py), where they are
+    # also marked unverified. ASSUMPTION.
+    alpha_n: float = 0.5
+    alpha_T: float = 1.0
+
+    # --- Breeder -----------------------------------------------------------
+    # Li-6 atom percent in lithium. Default 90%: the enrichment ARC's TBR
+    # relies on (Sorbom 2015). Natural lithium is
+    # 100 * openmc.data.NATURAL_ABUNDANCE["Li6"] = 7.589%.
+    li6_enrichment_pct: float = 90.0
+
+    # --- Radial build and coils ---------------------------------------------
+    layers: tuple[Layer, ...] = DEFAULT_LAYERS
+    # Central solenoid: an annulus just inside the TF inboard leg.
+    # ASSUMPTION: CS dimensions are starting values, not from a reference.
+    cs_gap: float = 3.0           # cm, radial gap between CS and TF inboard leg
+    cs_thickness: float = 50.0    # cm, radial thickness of the CS winding
+    cs_half_height: float = 350.0 # cm, CS extends over -h < z < h
+    pf_coils: tuple[PFCoil, ...] = DEFAULT_PF_COILS
+
+    # ----------------------------------------------------------------------
+    # Derived quantities (read-only, always consistent with the inputs)
+    # ----------------------------------------------------------------------
+
+    @property
+    def a(self) -> float:
+        """Minor radius [cm]."""
+        return self.R0 / self.A
+
+    @property
+    def inboard_build(self) -> float:
+        """Total radial thickness of all layers at the inboard midplane [cm]."""
+        return sum(layer.t_inboard for layer in self.layers)
+
+    @property
+    def cs_outer_radius(self) -> float:
+        """Outer radius of the central solenoid [cm]: the innermost point of
+        the radial build (TF inboard leg) minus the CS gap."""
+        return self.R0 - self.a - self.inboard_build - self.cs_gap
+
+    @property
+    def cs_inner_radius(self) -> float:
+        """Bore radius of the central solenoid [cm]."""
+        return self.cs_outer_radius - self.cs_thickness
+
+    @property
+    def T0_keV(self) -> float:
+        """Central ion temperature [keV] for T = T0 (1 - rho^2)^alpha_T.
+
+        Uses the large-aspect-ratio (cylindrical) volume average,
+        <(1 - rho^2)^alpha> = 1 / (1 + alpha), so T0 = <T> (1 + alpha_T).
+        This is the same relation as the course POPCON script. It ignores the
+        small toroidal (R-weighting) correction; source.py reports the exact
+        volume average of the profile it actually builds.
+        """
+        return self.Ti_keV * (1.0 + self.alpha_T)
+
+    @property
+    def neutron_rate(self) -> float:
+        """D-T neutron source rate S [neutrons/s].
+
+        One reaction releases Q = 17.59 MeV and exactly one neutron, so
+        S = P_fus / Q. (Dividing by 14.1 MeV instead would overcount by 25%,
+        because the 3.5 MeV alpha carries the rest of the energy.)
+        """
+        return self.P_fus_MW * 1.0e6 / (Q_DT_MEV * JOULE_PER_MEV)
+
+    # ----------------------------------------------------------------------
+    # Validation
+    # ----------------------------------------------------------------------
+
+    def __post_init__(self):
+        # Plasma shape
+        if self.R0 <= 0:
+            raise ValueError(f"R0 must be positive, got {self.R0}")
+        if self.A <= 1:
+            raise ValueError(f"aspect ratio A must exceed 1, got {self.A}")
+        if self.kappa <= 0:
+            raise ValueError(f"kappa must be positive, got {self.kappa}")
+        if not -1 < self.delta < 1:
+            raise ValueError(f"delta must lie in (-1, 1), got {self.delta}")
+        # An even count guarantees vertices exactly at theta = 0 and pi,
+        # i.e. at the outboard and inboard midplanes.
+        if self.n_boundary_points < 16 or self.n_boundary_points % 2:
+            raise ValueError("n_boundary_points must be an even number >= 16")
+
+        # Plasma physics
+        if self.P_fus_MW <= 0:
+            raise ValueError(f"P_fus_MW must be positive, got {self.P_fus_MW}")
+        if self.alpha_n < 0 or self.alpha_T < 0:
+            raise ValueError("profile exponents alpha_n, alpha_T must be >= 0")
+        # Bosch-Hale's D-T fit is valid for 0.2 <= T <= 100 keV.
+        if self.Ti_keV < 0.2 or self.T0_keV > 100.0:
+            raise ValueError(
+                f"Ti_keV={self.Ti_keV} gives T0={self.T0_keV:.1f} keV; "
+                "Bosch-Hale is valid only for 0.2-100 keV")
+
+        # Breeder
+        if not 0 <= self.li6_enrichment_pct <= 100:
+            raise ValueError("li6_enrichment_pct must lie in [0, 100]")
+
+        # Radial build
+        if not self.layers:
+            raise ValueError("at least one layer is required")
+        names = [layer.name for layer in self.layers]
+        if len(set(names)) != len(names):
+            raise ValueError(f"layer names must be unique: {names}")
+        for layer in self.layers:
+            if layer.t_inboard <= 0 or layer.t_outboard <= 0:
+                raise ValueError(
+                    f"layer {layer.name!r} has a non-positive thickness")
+
+        # Everything inboard of the plasma must fit between the axis and the
+        # plasma edge at R0 - a.
+        if self.inboard_build >= self.R0 - self.a:
+            raise ValueError(
+                f"inboard build {self.inboard_build:.1f} cm exceeds the "
+                f"available space R0 - a = {self.R0 - self.a:.1f} cm")
+        if self.cs_gap < 0:
+            raise ValueError("cs_gap must be >= 0")
+        if self.cs_thickness <= 0 or self.cs_half_height <= 0:
+            raise ValueError("CS thickness and half-height must be positive")
+        if self.cs_inner_radius < 0:
+            raise ValueError(
+                f"CS bore radius would be {self.cs_inner_radius:.1f} cm; "
+                "reduce the inboard build, CS gap, or CS thickness")
+
+        # PF coils: sizes positive, entirely at R > 0. Overlaps with the TF
+        # shell are checked in geometry.py, where the shell actually exists.
+        for coil in self.pf_coils:
+            if coil.dr <= 0 or coil.dz <= 0:
+                raise ValueError(f"PF coil {coil.name!r} needs dr, dz > 0")
+            if coil.r - coil.dr / 2 <= 0:
+                raise ValueError(f"PF coil {coil.name!r} crosses the axis")
+
+
+# ==========================================================================
+# FILE: generomak/plots.py
+# ==========================================================================
+
+"""Figures for the Generomak model.
+
+Geometry plots use OpenMC's own plotter (`Universe.plot`), which runs the
+`openmc` executable in plot mode, so what you see is what the transport code
+sees: every pixel is colored by the material OpenMC finds at that point.
+
+Compare saved spectra (e.g. two nuclear data libraries) from the command line:
+    python -m generomak.plots \
+        FENDL-3.2=outputs/run_fendl/first_wall_spectrum.csv \
+        ENDF/B-VIII.1=outputs/run_endf/first_wall_spectrum.csv --out cmp.png
+"""
+
+import argparse
+
+import matplotlib
+
+matplotlib.use("Agg")  # write files; no display needed (WSL)
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.colors import to_rgb
+
+from .geometry import Build, miller_rz
+from .params import GeneromakParams
+from .source import (E0_NEUTRON_EV, M_RAT_DT, PlasmaSource, sigma_v_dt,
+                     temperature_keV)
+from .tallies import FluxSpectrum, load_spectrum_csv
+
+# Series colors for comparisons (same categorical order as materials).
+OPENMC_COLOR = "#2a78d6"     # blue: what OpenMC sampled
+REFERENCE_COLOR = "#eb6834"  # orange: independent reference / expectation
+THIRD_COLOR = "#1baf7a"      # aqua
+
+# One fixed color per material key (colorblind-validated categorical order).
+# Void cells are left white.
+MATERIAL_COLORS = {
+    "inconel718": "#2a78d6",  # blue
+    "flibe": "#eb6834",       # orange
+    "beryllium": "#1baf7a",   # aqua
+    "tih2": "#eda100",        # yellow
+    "magnet": "#e87ba4",      # pink
+    "tungsten": "#008300",    # green
+    "ss316l": "#6250d6",      # violet
+    "copper": "#e34948",      # red
+    "pbli": "#7a5a3a",        # brown
+    "ss316l_cu": "#9b6fd1",   # light violet
+}
+
+
+def _rgb255(hex_color: str) -> tuple[int, int, int]:
+    return tuple(round(255 * c) for c in to_rgb(hex_color))
+
+
+def plot_geometry(build: Build, p: GeneromakParams, path: str) -> None:
+    """Save an RZ cross-section colored by material, with cell outlines.
+
+    Three panels: the full machine (R >= 0), and zooms on the inboard and
+    outboard midplane where the thin first-wall/vacuum-vessel layers are
+    otherwise invisible.
+    """
+    universe = build.geometry.root_universe
+    # OpenMC wants (R, G, B) in 0-255, not hex strings.
+    colors = {mat: _rgb255(MATERIAL_COLORS[mat.name])
+              for mat in build.geometry.get_all_materials().values()}
+
+    # Zoom windows: 20 cm wide, centered on the first wall at each midplane.
+    fw_index = 1 + [layer.name for layer in p.layers].index("first_wall")
+    fw = build.boundaries[fw_index].points
+    n = p.n_boundary_points
+    r_fw_out, r_fw_in = fw[0, 0], fw[n // 2, 0]
+
+    views = [
+        ("Full machine (RZ)", (build.r_max / 2, 0.0, 0.0),
+         (build.r_max, 2 * build.z_max), 600),
+        ("Inboard midplane", (r_fw_in - 5.0, 0.0, 0.0), (20.0, 20.0), 400),
+        ("Outboard midplane", (r_fw_out + 5.0, 0.0, 0.0), (20.0, 20.0), 400),
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(16, 7),
+                             gridspec_kw={"width_ratios": [0.8, 1, 1]})
+    for ax, (title, origin, width, pixels) in zip(axes, views):
+        universe.plot(origin=origin, width=width, basis="xz",
+                      pixels=pixels * pixels, color_by="material",
+                      colors=colors, outline=True, axes=ax,
+                      legend=(ax is axes[0]),
+                      legend_kwargs={"loc": "upper center", "ncol": 3,
+                                     "bbox_to_anchor": (0.5, -0.1),
+                                     "fontsize": 9})
+        ax.set_title(title)
+        ax.set_xlabel("R [cm]")
+        ax.set_ylabel("Z [cm]")
+    fig.suptitle(f"Generomak geometry: R0={p.R0:.0f} cm, a={p.a:.1f} cm, "
+                 f"kappa={p.kappa}, delta={p.delta}")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_source_check(p: GeneromakParams, plasma: PlasmaSource,
+                      R, Z, rho, E, R_ref, Z_ref, rho_ref, path: str) -> None:
+    """Six panels comparing OpenMC's sampled source with expectations:
+    birth map, model profiles, rho / R / Z distributions (OpenMC vs the
+    independent rejection sampler), and the energy spectrum (vs Muir)."""
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9))
+
+    # (a) Where neutrons are born, with the plasma boundary.
+    ax = axes[0, 0]
+    counts, r_edges, z_edges = np.histogram2d(R, Z, bins=(60, 100))
+    counts = np.ma.masked_equal(counts, 0)  # leave empty bins white
+    mesh = ax.pcolormesh(r_edges, z_edges, counts.T, cmap="Blues")
+    fig.colorbar(mesh, ax=ax, label="samples per bin")
+    r_b, z_b = miller_rz(p, 1.0, np.linspace(0, 2 * np.pi, 400))
+    ax.plot(r_b, z_b, color="black", lw=1, label="plasma boundary")
+    ax.set_aspect("equal")
+    ax.set(title="Birth positions (OpenMC)", xlabel="R [cm]", ylabel="Z [cm]")
+    ax.legend(loc="upper right", fontsize=8)
+
+    # (b) The model profiles that define the source.
+    ax = axes[0, 1]
+    x = np.linspace(0, 1, 400)
+    n_rel = (1 - x**2) ** p.alpha_n
+    T = temperature_keV(p, x)
+    s_rel = n_rel**2 * sigma_v_dt(T)
+    ax.plot(x, n_rel, color=OPENMC_COLOR, lw=2, label="n / n0")
+    ax.plot(x, T / p.T0_keV, color=REFERENCE_COLOR, lw=2, label="T / T0")
+    ax.plot(x, s_rel / s_rel.max(), color=THIRD_COLOR, lw=2,
+            label="emission n²<σv> (norm.)")
+    ax.set(title=f"Profiles: T0 = {p.T0_keV:.0f} keV, alpha_n = {p.alpha_n},"
+                 f" alpha_T = {p.alpha_T}", xlabel="rho", ylabel="relative")
+    ax.legend(fontsize=8)
+
+    # (c)-(e) Marginal distributions, OpenMC vs rejection sampler.
+    for ax, name, a, b in ((axes[0, 2], "rho", rho, rho_ref),
+                           (axes[1, 0], "R [cm]", R, R_ref),
+                           (axes[1, 1], "Z [cm]", Z, Z_ref)):
+        bins = np.linspace(min(a.min(), b.min()), max(a.max(), b.max()), 60)
+        ax.hist(b, bins=bins, density=True, histtype="stepfilled",
+                color=REFERENCE_COLOR, alpha=0.35,
+                label="rejection sampler (reference)")
+        ax.hist(a, bins=bins, density=True, histtype="step", lw=2,
+                color=OPENMC_COLOR, label="OpenMC mesh source")
+        ax.set(title=f"Distribution of {name.split()[0]}", xlabel=name,
+               ylabel="probability density")
+        ax.legend(fontsize=8)
+
+    # (f) Energy spectrum vs the Muir Gaussian.
+    ax = axes[1, 2]
+    sigma = np.sqrt(2 * E0_NEUTRON_EV * plasma.burn_T_keV * 1e3 / M_RAT_DT)
+    E_MeV = E / 1e6
+    ax.hist(E_MeV, bins=60, density=True, histtype="step", lw=2,
+            color=OPENMC_COLOR, label="OpenMC samples")
+    e = np.linspace(E_MeV.min(), E_MeV.max(), 300)
+    s_MeV = sigma / 1e6
+    ax.plot(e, np.exp(-0.5 * ((e - E0_NEUTRON_EV / 1e6) / s_MeV) ** 2)
+            / (s_MeV * np.sqrt(2 * np.pi)), color=REFERENCE_COLOR, lw=2,
+            label=f"Muir, kT = {plasma.burn_T_keV:.1f} keV")
+    ax.set(title="Birth energy", xlabel="E [MeV]",
+           ylabel="probability density [1/MeV]")
+    ax.legend(fontsize=8)
+
+    fig.suptitle(f"Source check: {len(R):,} neutrons sampled by OpenMC")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def plot_spectra(spectra: dict[str, FluxSpectrum], path: str,
+                 title: str) -> None:
+    """First-wall neutron spectrum: phi(E) and E*phi(E), one line per run.
+
+    Left: phi(E) per unit energy (spans many decades).
+    Right: E*phi(E), flux per unit lethargy: removes the 1/E slope of a
+    slowing-down spectrum, so the 14 MeV peak and the moderated tail sit on
+    a comparable scale. Both log-log; x starts at the lowest group with any
+    score. Shaded bands are +/- 1 sigma.
+    """
+    colors = (OPENMC_COLOR, REFERENCE_COLOR, THIRD_COLOR)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    scored = [s.energy_edges[:-1][s.flux > 0] for s in spectra.values()]
+    e_min = min(e.min() for e in scored) / 1e6
+    for ax, attr, ylabel in (
+            (axes[0], "per_unit_energy", "phi(E)  [n / cm² / s / eV]"),
+            (axes[1], "per_unit_lethargy", "E·phi(E)  [n / cm² / s]")):
+        y_positive = [getattr(s, attr)[s.flux > 0] for s in spectra.values()]
+        ax.set_ylim(0.5 * min(y.min() for y in y_positive),
+                    2.0 * max(y.max() for y in y_positive))
+        for (label, spec), color in zip(spectra.items(), colors):
+            y = getattr(spec, attr)
+            dy = y * np.where(spec.flux > 0, spec.rel_err, 0.0)
+            edges = spec.energy_edges / 1e6
+            ax.stairs(y, edges, color=color, lw=1.5,
+                      label=f"{label}: total {spec.total:.3e} n/cm²/s")
+            ax.stairs(y + dy, edges, baseline=y - dy, fill=True,
+                      color=color, alpha=0.25)
+        ax.axvline(E0_NEUTRON_EV / 1e6, color="0.4", ls="--", lw=1)
+        ax.annotate("14.08 MeV birth", (E0_NEUTRON_EV / 1e6, 0.97),
+                    xycoords=("data", "axes fraction"), ha="right",
+                    va="top", fontsize=8, color="0.3", rotation=90)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(e_min, 2e1)
+        ax.set_xlabel("Neutron energy E [MeV]")
+        ax.set_ylabel(ylabel)
+        ax.grid(True, which="major", alpha=0.3)
+    axes[0].set_title("Flux per unit energy")
+    axes[1].set_title("Flux per unit lethargy")
+    axes[1].legend(loc="upper left", fontsize=8)
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Overlay saved spectra")
+    parser.add_argument("spectra", nargs="+", help="LABEL=path/to/csv")
+    parser.add_argument("--out", default="outputs/spectrum_comparison.png")
+    parser.add_argument("--title", default="First-wall neutron flux spectrum")
+    args = parser.parse_args()
+    spectra = {}
+    for item in args.spectra:
+        label, path = item.split("=", 1)
+        spectra[label] = load_spectrum_csv(path)
+    plot_spectra(spectra, args.out, args.title)
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# ==========================================================================
+# FILE: generomak/run.py
+# ==========================================================================
+
+"""Command line: build the Generomak model, run OpenMC, report results.
+
+    python -m generomak.run --particles 25000 --batches 20
+    python -m generomak.run --particles 5000 --batches 20 --tbr --heating \
+        --cross-sections ~/nuclear_data_fusion/endfb-viii.1/endfb-viii.1-hdf5/cross_sections.xml
+    python -m generomak.run --postprocess --out outputs/run   # no transport
+
+Nuclear data: --cross-sections PATH, else the OPENMC_CROSS_SECTIONS variable.
+(--heating needs ENDF/B-VIII.1: see materials.check_photon_data.)
+
+Output folder (default outputs/run):
+  statepoint.*.h5, summary.h5   OpenMC results (per source neutron)
+  first_wall_spectrum.csv       spectrum in n/cm^2/s, one row per group
+  first_wall_spectrum.png       phi(E) and E*phi(E)
+
+--postprocess re-reads an existing statepoint and redoes the report and
+plots. It rebuilds the geometry from the current parameters to get the
+first-wall volume, so do not change params.py between run and postprocess.
+"""
+
+import argparse
+import time
+from pathlib import Path
+
+import openmc
+
+from . import tallies
+from .build import build_model
+from .geometry import analytic_volumes, build_geometry
+from .materials import configure_cross_sections, make_materials
+from .params import GeneromakParams
+from .plots import plot_spectra
+from .source import E0_NEUTRON_EV
+
+
+def report(sp: openmc.StatePoint, p: GeneromakParams, fw_volume: float,
+           out: Path, library_label: str) -> None:
+    """Print normalized results, statistics and sanity checks; save the
+    spectrum as CSV and PNG."""
+    n_hist = sp.n_particles * sp.n_batches
+    print(f"S = P_fus / Q_DT = {p.neutron_rate:.4e} n/s;  first-wall volume "
+          f"(Pappus) = {fw_volume:.4e} cm^3;  {n_hist:,} source neutrons")
+
+    spec = tallies.first_wall_spectrum(sp, p, fw_volume)
+    tallies.save_spectrum_csv(spec, out / "first_wall_spectrum.csv")
+    plot_spectra({library_label: spec}, str(out / "first_wall_spectrum.png"),
+                 f"First-wall neutron flux, P_fus = {p.P_fus_MW:.0f} MW, "
+                 f"{n_hist:,} source neutrons")
+
+    errs = tallies.error_summary(spec, E0_NEUTRON_EV)
+    print(f"First-wall flux: {spec.total:.4e} +/- {spec.total_std_dev:.2e} "
+          f"n/cm^2/s (rel. err {errs.total_rel_err:.2%})")
+    print(f"  groups scored {errs.n_scored}/{errs.n_groups}; the "
+          f"{errs.n_main} groups carrying {tallies.FLUX_FRACTION:.0%} of the "
+          f"flux have worst rel. err {errs.worst_main_rel_err:.1%}; "
+          f"14 MeV group rel. err {errs.peak_rel_err:.2%}")
+    if errs.acceptable:
+        print("  statistics ACCEPTABLE (total < "
+              f"{tallies.TOTAL_REL_ERR_TARGET:.0%}, main groups < "
+              f"{tallies.GROUP_REL_ERR_TARGET:.0%})")
+    else:
+        # Relative error falls as 1/sqrt(N): N_needed = N (err / target)^2
+        worst = max(errs.worst_main_rel_err / tallies.GROUP_REL_ERR_TARGET,
+                    errs.total_rel_err / tallies.TOTAL_REL_ERR_TARGET)
+        print(f"  statistics NOT yet acceptable; about "
+              f"{n_hist * worst**2:,.0f} source neutrons needed")
+
+    sanity = tallies.spectrum_sanity(spec, E0_NEUTRON_EV)
+    print(f"  sanity {'PASS' if sanity.ok else 'FAIL'}: E*phi(E) peak at "
+          f"{sanity.peak_energy_ev / 1e6:.2f} MeV; {sanity.frac_above_10MeV:.0%}"
+          f" of flux above 10 MeV, {sanity.frac_below_1MeV:.0%} below 1 MeV "
+          "(moderated tail)")
+
+    names = [t.name for t in sp.tallies.values()]
+    if tallies.TRITIUM in names:
+        tbr, tbr_sd = tallies.model_total(sp, tallies.TRITIUM)
+        print(f"TBR = {tbr:.4f} +/- {tbr_sd:.4f}")
+        for cell, (m, s) in tallies.per_cell(sp, tallies.TRITIUM).items():
+            if m > 0:
+                print(f"    {cell:18s} {m:.4f} +/- {s:.4f}  "
+                      f"({m / tbr:.0%} of total)")
+    if tallies.HEATING in names:
+        to_w = tallies.ev_per_neutron_to_watts(p)
+        heat, heat_sd = tallies.model_total(sp, tallies.HEATING)
+        print(f"Total nuclear heating = {heat * to_w / 1e6:.1f} +/- "
+              f"{heat_sd * to_w / 1e6:.1f} MW")
+        for cell, (m, s) in tallies.per_cell(sp, tallies.HEATING).items():
+            if m > 0:
+                print(f"    {cell:18s} {m * to_w / 1e6:8.2f} +/- "
+                      f"{s * to_w / 1e6:.2f} MW")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--particles", type=int, default=25_000,
+                        help="source neutrons per batch")
+    parser.add_argument("--batches", type=int, default=20)
+    parser.add_argument("--groups", choices=tallies.GROUP_CHOICES,
+                        default=tallies.DEFAULT_GROUPS)
+    parser.add_argument("--tbr", action="store_true",
+                        help="also tally tritium production (TBR)")
+    parser.add_argument("--heating", action="store_true",
+                        help="also tally heating (turns on photon transport)")
+    parser.add_argument("--cross-sections", help="path to cross_sections.xml")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--out", type=Path, default=Path("outputs/run"))
+    parser.add_argument("--postprocess", action="store_true",
+                        help="skip transport; re-read the statepoint in --out")
+    args = parser.parse_args()
+
+    library = configure_cross_sections(args.cross_sections)
+    library_label = Path(library).parent.name  # e.g. fendl-3.2-hdf5
+    print(f"Nuclear data: {library}")
+    p = GeneromakParams()
+
+    if args.postprocess:
+        build = build_geometry(p, make_materials(p))
+        fw_volume = analytic_volumes(build, p)["first_wall"]
+        statepoint = sorted(args.out.glob("statepoint.*.h5"))[-1]
+    else:
+        gm = build_model(p, args.particles, args.batches, args.groups,
+                         args.tbr, args.heating, args.seed)
+        fw_volume = gm.volumes["first_wall"]
+        args.out.mkdir(parents=True, exist_ok=True)
+        start = time.time()
+        statepoint = gm.model.run(cwd=args.out, output=False)
+        elapsed = time.time() - start
+        print(f"OpenMC run: {elapsed:.0f} s "
+              f"({args.particles * args.batches / elapsed:,.0f} neutrons/s)")
+
+    with openmc.StatePoint(statepoint) as sp:
+        report(sp, p, fw_volume, args.out, library_label)
+
+
+if __name__ == "__main__":
+    main()
+
+
+# ==========================================================================
+# FILE: generomak/source.py
+# ==========================================================================
+
+"""D-T plasma neutron source built from GeneromakParams.
+
+Space: neutrons are born where the plasma burns. The emission density is
+    s(R, Z) ~ n_D n_T <sigma v>(T) ~ n(rho)^2 <sigma v>(T(rho))
+for a 50/50 D-T mix, with profiles
+    n(rho) = n0 (1 - rho^2)^alpha_n,   T(rho) = T0 (1 - rho^2)^alpha_T
+and rho the flux-surface label (rho = 0 on axis, 1 at the plasma edge).
+The overall scale (n0, the 1/4 from n_D = n_T = n/2) cancels: OpenMC works per
+source neutron and run.py multiplies by S = P_fus / Q_DT afterwards.
+
+OpenMC samples this through `openmc.stats.MeshSpatial`: an (R, Z) cylindrical
+mesh covering the plasma, with each element's strength set to s at the
+element center (zero outside the plasma). OpenMC picks an element with
+probability ~ s * volume, then a uniform point inside it.
+
+Energy: Gaussian (Muir) spectrum, mean e0, sigma = sqrt(2 e0 kT / m_rat)
+(Brysk, Plasma Phys. 15, 611 (1973); `openmc.stats.muir`), so the width grows
+as sqrt(T). One spectrum serves the whole plasma, with kT = the burn-weighted
+ion temperature (what a neutron spectrometer would infer).
+
+Angle: isotropic (thermal plasma, no beam-driven anisotropy).
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+import openmc
+import openmc.data
+
+from .geometry import miller_rz
+from .params import GeneromakParams
+
+# ASSUMPTION: mean neutron birth energy, as specified for this project. For
+# comparison, zero-temperature D-T kinematics gives Q * m_He4 / (m_He4 + m_n)
+# = 14.05 MeV; thermal motion of the reactants shifts the mean up by a few
+# tens of keV at 10-20 keV (Ballabio et al., Nucl. Fusion 38, 1723 (1998)).
+E0_NEUTRON_EV = 14.08e6
+
+# Mass of the reactants D + T in amu (for the Muir width), from OpenMC's AME
+# masses: ~5.03.
+M_RAT_DT = openmc.data.atomic_mass("H2") + openmc.data.atomic_mass("H3")
+
+# Mesh element size for the spatial source [cm]. 2 cm elements resolve the
+# profiles finely compared with a ~ 113 cm.
+SOURCE_MESH_CM = 2.0
+
+
+# ---------------------------------------------------------------------------
+# Reaction rate
+# ---------------------------------------------------------------------------
+
+def sigma_v_dt(T_keV):
+    """Maxwellian-averaged D-T reactivity <sigma v> [cm^3/s].
+
+    Bosch & Hale, Nucl. Fusion 32, 611 (1992), Eqs. 12-14 with the T(d,n)He4
+    coefficients of Table VII. Valid for 0.2 <= T <= 100 keV; T is clipped to
+    that range (below 0.2 keV the rate is negligible anyway). Same formula and
+    coefficients as the course POPCON script (which returns m^3/s).
+    """
+    T = np.clip(T_keV, 0.2, 100.0)
+    BG, mrc2 = 34.3827, 1124656.0  # keV^(1/2), keV
+    C1, C2, C3, C4, C5, C6, C7 = (1.17302e-9, 1.51361e-2, 7.51886e-2,
+                                  4.60643e-3, 1.35e-2, -1.0675e-4, 1.366e-5)
+    theta = T / (1 - T * (C2 + T * (C4 + T * C6))
+                 / (1 + T * (C3 + T * (C5 + T * C7))))
+    xi = (BG**2 / (4 * theta)) ** (1 / 3)
+    return C1 * theta * np.sqrt(xi / (mrc2 * T**3)) * np.exp(-3 * xi)
+
+
+# ---------------------------------------------------------------------------
+# Flux-surface coordinate
+# ---------------------------------------------------------------------------
+
+def rho_of_rz(p: GeneromakParams, r, z):
+    """Flux-surface label rho at points (r, z).
+
+    The Miller surfaces in geometry.miller_rz are linear in rho about the
+    point (R0, 0): surface rho is the plasma boundary shrunk by the factor
+    rho toward (R0, 0). So for a point at distance d from (R0, 0) in polar
+    direction psi, rho = d / d_edge(psi), where d_edge(psi) is the distance to
+    the boundary in that direction. d_edge is tabulated on a fine boundary
+    curve and interpolated (periodic in psi).
+    ASSUMPTION: self-similar surfaces (same kappa, delta at every rho, no
+    Shafranov shift), the same assumption as the geometry.
+    """
+    theta = np.linspace(0.0, 2.0 * np.pi, 4096, endpoint=False)
+    r_edge, z_edge = miller_rz(p, 1.0, theta)
+    psi_edge = np.arctan2(z_edge, r_edge - p.R0)
+    d_edge = np.hypot(r_edge - p.R0, z_edge)
+    # The lookup needs each direction psi to hit the boundary once, i.e. psi
+    # increasing with theta. True for any realistic delta; guard anyway.
+    if np.any(np.diff(np.unwrap(psi_edge)) <= 0):
+        raise ValueError("plasma boundary is not star-shaped about (R0, 0)")
+    order = np.argsort(psi_edge)
+
+    r, z = np.asarray(r, float), np.asarray(z, float)
+    psi = np.arctan2(z, r - p.R0)
+    d_edge_at_psi = np.interp(psi, psi_edge[order], d_edge[order],
+                              period=2.0 * np.pi)
+    return np.hypot(r - p.R0, z) / d_edge_at_psi
+
+
+# ---------------------------------------------------------------------------
+# Profiles and emission density
+# ---------------------------------------------------------------------------
+
+def temperature_keV(p: GeneromakParams, rho):
+    """Ion temperature T0 (1 - rho^2)^alpha_T; 0 outside the plasma."""
+    x = np.clip(1.0 - np.asarray(rho, float) ** 2, 0.0, None)
+    return p.T0_keV * x ** p.alpha_T
+
+
+def emission_density(p: GeneromakParams, r, z):
+    """Relative neutron emission per unit volume at (r, z):
+    (1 - rho^2)^(2 alpha_n) <sigma v>(T(rho)); exactly 0 for rho >= 1."""
+    rho = rho_of_rz(p, r, z)
+    inside = rho < 1.0
+    x = np.clip(1.0 - rho**2, 0.0, None)
+    density = x ** (2 * p.alpha_n) * sigma_v_dt(temperature_keV(p, rho))
+    return np.where(inside, density, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# OpenMC source
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PlasmaSource:
+    """The OpenMC source plus the numbers used to build it (for checks)."""
+    source: openmc.IndependentSource
+    mesh: openmc.CylindricalMesh
+    density: np.ndarray        # emission density at element centers, (nr, nz)
+    burn_T_keV: float          # emission-weighted ion temperature (Muir kT)
+    volume_avg_T_keV: float    # exact volume average of T(rho) on the mesh
+
+
+def build_source(p: GeneromakParams,
+                 element_cm: float = SOURCE_MESH_CM) -> PlasmaSource:
+    """Mesh-based D-T source over the plasma cross-section."""
+    # (R, Z) mesh just covering the plasma; one phi bin (axisymmetric).
+    nr = int(np.ceil(2 * p.a / element_cm))
+    nz = int(np.ceil(2 * p.kappa * p.a / element_cm))
+    r_grid = np.linspace(p.R0 - p.a, p.R0 + p.a, nr + 1)
+    z_grid = np.linspace(-p.kappa * p.a, p.kappa * p.a, nz + 1)
+    mesh = openmc.CylindricalMesh(r_grid=r_grid, z_grid=z_grid,
+                                  name="plasma source mesh")
+
+    # Emission density at element centers, shape (nr, nz).
+    r_mid = 0.5 * (r_grid[:-1] + r_grid[1:])
+    z_mid = 0.5 * (z_grid[:-1] + z_grid[1:])
+    R, Z = np.meshgrid(r_mid, z_mid, indexing="ij")
+    density = emission_density(p, R, Z)
+
+    # Element volumes: pi (r2^2 - r1^2) dz (one full 2 pi phi bin).
+    dV = (np.pi * np.diff(r_grid**2))[:, None] * np.diff(z_grid)[None, :]
+    rho = rho_of_rz(p, R, Z)
+    inside = rho < 1.0
+    T = temperature_keV(p, rho)
+    burn_T = float((density * dV * T).sum() / (density * dV).sum())
+    volume_avg_T = float((T * dV)[inside].sum() / dV[inside].sum())
+
+    # OpenMC orders mesh elements with r varying fastest, then phi, then z,
+    # i.e. Fortran order of the (nr, nphi=1, nz) array. volume_normalized=True
+    # makes OpenMC multiply each density by its element volume.
+    space = openmc.stats.MeshSpatial(mesh, strengths=density.ravel(order="F"),
+                                     volume_normalized=True)
+    energy = openmc.stats.muir(e0=E0_NEUTRON_EV, m_rat=M_RAT_DT,
+                               kt=burn_T * 1e3)
+    source = openmc.IndependentSource(space=space, energy=energy,
+                                      angle=openmc.stats.Isotropic(),
+                                      particle="neutron")
+    return PlasmaSource(source, mesh, density, burn_T, volume_avg_T)
+
+
+# ==========================================================================
+# FILE: generomak/tallies.py
+# ==========================================================================
+
+"""Tally definitions and their normalization to physical units.
+
+OpenMC reports every tally per source neutron. Physical values follow from
+the D-T neutron rate S = P_fus / Q_DT (params.neutron_rate):
+
+  flux:      OpenMC "flux" = track length summed over the cell [cm per
+             source neutron]. Dividing by the cell volume V gives the
+             volume-averaged scalar flux per source neutron [1/cm^2]; times S
+             gives phi [n / cm^2 / s].
+  tritium:   "H3-production" = tritons made per source neutron; summed over
+             the model it is the tritium breeding ratio (TBR).
+  heating:   "heating" = energy deposited [eV per source neutron]; times
+             S and J/eV gives watts. Needs photon transport so gamma energy
+             is deposited where the gammas stop, not where they were born.
+
+Required tally: the first-wall neutron flux spectrum. TBR and heating are
+optional (run.py flags).
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+import openmc
+
+from .geometry import Build
+from .params import JOULE_PER_MEV, GeneromakParams
+
+# Energy groups for the flux spectrum. VITAMIN-J-175 is a standard fusion
+# shielding structure (1e-5 eV - 19.64 MeV); CCFE-709 is much finer.
+DEFAULT_GROUPS = "VITAMIN-J-175"
+GROUP_CHOICES = ("VITAMIN-J-175", "CCFE-709")
+
+FW_SPECTRUM = "first_wall_flux_spectrum"
+FW_TOTAL = "first_wall_flux_total"
+TRITIUM = "tritium_production"
+HEATING = "heating"
+TOTAL_SUFFIX = "_total"  # unfiltered twin of a per-cell tally
+
+
+def make_tallies(build: Build, groups: str = DEFAULT_GROUPS,
+                 tbr: bool = False, heating: bool = False) -> openmc.Tallies:
+    """Tallies for one run.
+
+    Always: the first-wall neutron flux spectrum, plus the same flux with no
+    energy filter (so OpenMC computes the total's uncertainty directly; the
+    group errors cannot simply be combined because groups are correlated).
+    Optional: tritium production and heating in every material-filled cell.
+    """
+    fw = openmc.CellFilter([build.cells["first_wall"]])
+    neutrons = openmc.ParticleFilter(["neutron"])
+
+    spectrum = openmc.Tally(name=FW_SPECTRUM)
+    spectrum.filters = [fw, neutrons,
+                        openmc.EnergyFilter.from_group_structure(groups)]
+    spectrum.scores = ["flux"]
+
+    total = openmc.Tally(name=FW_TOTAL)
+    total.filters = [fw, neutrons]
+    total.scores = ["flux"]
+    tallies = [spectrum, total]
+
+    # Optional per-cell tallies, each with an unfiltered twin for the
+    # model-wide total and its exact uncertainty (same reason as above).
+    filled = [c for c in build.cells.values() if c.fill is not None]
+    optional = []
+    if tbr:
+        optional.append((TRITIUM, "H3-production"))
+    if heating:
+        optional.append((HEATING, "heating"))  # neutron + photon deposition
+    for name, score in optional:
+        per_cell_tally = openmc.Tally(name=name)
+        per_cell_tally.filters = [openmc.CellFilter(filled)]
+        per_cell_tally.scores = [score]
+        whole_model = openmc.Tally(name=name + TOTAL_SUFFIX)
+        whole_model.scores = [score]
+        tallies += [per_cell_tally, whole_model]
+    return openmc.Tallies(tallies)
+
+
+# ---------------------------------------------------------------------------
+# Reading results back in physical units
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FluxSpectrum:
+    """First-wall neutron flux spectrum, volume-averaged over the cell."""
+    energy_edges: np.ndarray  # eV, length G + 1
+    flux: np.ndarray          # n / cm^2 / s in each group, length G
+    std_dev: np.ndarray       # 1-sigma of flux, length G
+    total: float              # n / cm^2 / s, all energies
+    total_std_dev: float
+
+    @property
+    def rel_err(self) -> np.ndarray:
+        """Relative error per group (inf where the group scored nothing)."""
+        safe = np.where(self.flux > 0, self.flux, 1.0)
+        return np.where(self.flux > 0, self.std_dev / safe, np.inf)
+
+    @property
+    def per_unit_energy(self) -> np.ndarray:
+        """phi(E) [n / cm^2 / s / eV]: group flux / group width dE."""
+        return self.flux / np.diff(self.energy_edges)
+
+    @property
+    def per_unit_lethargy(self) -> np.ndarray:
+        """E * phi(E) [n / cm^2 / s]: group flux / lethargy width
+        du = ln(E_hi / E_lo). On a log-energy axis the area under this curve
+        is proportional to flux, so peaks and tails compare fairly."""
+        return self.flux / np.diff(np.log(self.energy_edges))
+
+
+def save_spectrum_csv(spec: FluxSpectrum, path) -> None:
+    """One row per group; the total is written in the header."""
+    table = np.column_stack([spec.energy_edges[:-1], spec.energy_edges[1:],
+                             spec.flux, spec.std_dev])
+    np.savetxt(path, table, delimiter=",", fmt="%.6e",
+               header=f"total_flux={spec.total:.6e},"
+                      f"total_std_dev={spec.total_std_dev:.6e}\n"
+                      "E_low_eV,E_high_eV,flux_n_per_cm2_s,"
+                      "std_dev_n_per_cm2_s")
+
+
+def load_spectrum_csv(path) -> FluxSpectrum:
+    """Inverse of save_spectrum_csv."""
+    with open(path) as f:
+        header = dict(item.split("=") for item in
+                      f.readline().lstrip("# ").strip().split(","))
+    table = np.loadtxt(path, delimiter=",")
+    edges = np.append(table[:, 0], table[-1, 1])
+    return FluxSpectrum(edges, table[:, 2], table[:, 3],
+                        float(header["total_flux"]),
+                        float(header["total_std_dev"]))
+
+
+@dataclass
+class SpectrumSanity:
+    """Physics sanity of a first-wall spectrum."""
+    peak_energy_ev: float     # center of the highest E*phi(E) group > 1 MeV
+    peak_near_birth: bool     # within 1 MeV of the birth energy (the birth
+                              # spectrum is ~0.8 MeV wide, so neighbouring
+                              # groups can hold the maximum)
+    frac_above_10MeV: float    # mostly uncollided source neutrons
+    frac_below_1MeV: float     # neutrons slowed down by scattering
+
+    @property
+    def ok(self) -> bool:
+        """A first wall must see a 14 MeV peak plus a moderated tail
+        (neutrons scattered back from the blanket)."""
+        return self.peak_near_birth and self.frac_below_1MeV > 0.10
+
+
+def spectrum_sanity(spec: FluxSpectrum, birth_energy_ev: float):
+    lo, hi = spec.energy_edges[:-1], spec.energy_edges[1:]
+    fast = lo >= 1e6
+    i_peak = np.flatnonzero(fast)[np.argmax(spec.per_unit_lethargy[fast])]
+    peak = float(np.sqrt(lo[i_peak] * hi[i_peak]))
+    return SpectrumSanity(
+        peak_energy_ev=peak,
+        peak_near_birth=abs(peak - birth_energy_ev) < 1e6,
+        frac_above_10MeV=float(spec.flux[lo >= 1e7].sum() / spec.flux.sum()),
+        frac_below_1MeV=float(spec.flux[hi <= 1e6].sum() / spec.flux.sum()))
+
+
+def first_wall_spectrum(sp: openmc.StatePoint, p: GeneromakParams,
+                        fw_volume_cm3: float) -> FluxSpectrum:
+    """phi = (OpenMC flux tally / V_fw) * S, for each group and the total."""
+    factor = p.neutron_rate / fw_volume_cm3
+    spectrum = sp.get_tally(name=FW_SPECTRUM)
+    total = sp.get_tally(name=FW_TOTAL)
+    bins = spectrum.find_filter(openmc.EnergyFilter).bins  # (G, 2) [lo, hi]
+    edges = np.append(bins[:, 0], bins[-1, 1])
+    return FluxSpectrum(edges,
+                        spectrum.mean.ravel() * factor,
+                        spectrum.std_dev.ravel() * factor,
+                        float(total.mean.ravel()[0] * factor),
+                        float(total.std_dev.ravel()[0] * factor))
+
+
+def per_cell(sp: openmc.StatePoint, name: str) -> dict[str, tuple]:
+    """{cell name: (mean, std_dev)} per source neutron for a per-cell tally."""
+    tally = sp.get_tally(name=name)
+    cells = sp.summary.geometry.get_all_cells()
+    ids = tally.find_filter(openmc.CellFilter).bins
+    return {cells[i].name: (m, s) for i, m, s in
+            zip(ids, tally.mean.ravel(), tally.std_dev.ravel())}
+
+
+def model_total(sp: openmc.StatePoint, name: str) -> tuple[float, float]:
+    """(mean, std_dev) per source neutron of a tally's unfiltered twin."""
+    tally = sp.get_tally(name=name + TOTAL_SUFFIX)
+    return float(tally.mean.ravel()[0]), float(tally.std_dev.ravel()[0])
+
+
+def ev_per_neutron_to_watts(p: GeneromakParams) -> float:
+    """Conversion factor: eV per source neutron * S [n/s] * J/eV -> W."""
+    return p.neutron_rate * JOULE_PER_MEV * 1e-6
+
+
+# ---------------------------------------------------------------------------
+# Statistical acceptance of the required tally
+# ---------------------------------------------------------------------------
+
+# Rule of thumb from MCNP practice (MCNP manual, tally fluctuation charts):
+# a tally bin with relative error below 0.10 is generally reliable. We ask
+# that of every group in the "main" part of the spectrum (the groups that
+# together carry FLUX_FRACTION of the flux), and 1% for the total.
+TOTAL_REL_ERR_TARGET = 0.01
+GROUP_REL_ERR_TARGET = 0.10
+FLUX_FRACTION = 0.95
+
+
+@dataclass
+class ErrorSummary:
+    total_rel_err: float
+    n_groups: int
+    n_scored: int            # groups with a nonzero score
+    n_main: int              # groups carrying FLUX_FRACTION of the flux
+    worst_main_rel_err: float
+    peak_rel_err: float      # group containing the 14 MeV birth energy
+
+    @property
+    def acceptable(self) -> bool:
+        return (self.total_rel_err < TOTAL_REL_ERR_TARGET
+                and self.worst_main_rel_err < GROUP_REL_ERR_TARGET)
+
+
+def error_summary(spec: FluxSpectrum, peak_energy_ev: float) -> ErrorSummary:
+    rel = spec.rel_err
+    # Groups sorted by flux, largest first, until FLUX_FRACTION is covered.
+    order = np.argsort(spec.flux)[::-1]
+    cumulative = np.cumsum(spec.flux[order]) / spec.flux.sum()
+    main = order[: np.searchsorted(cumulative, FLUX_FRACTION) + 1]
+    peak = np.searchsorted(spec.energy_edges, peak_energy_ev) - 1
+    return ErrorSummary(total_rel_err=spec.total_std_dev / spec.total,
+                        n_groups=len(spec.flux),
+                        n_scored=int(np.count_nonzero(spec.flux)),
+                        n_main=len(main),
+                        worst_main_rel_err=float(rel[main].max()),
+                        peak_rel_err=float(rel[peak]))
+
+
+# ==========================================================================
+# FILE: deliverables/generomak_part2.py
+# ==========================================================================
+
+"""Generomak, 22.S906 Neutronics Project: every requested deliverable.
+
+Runs the Generomak model (package generomak/) at P_fus = 200 MW for the cases
+the assignment asks for, and converts OpenMC's per-source-neutron tallies to
+physical quantities:
+
+  1c  first-wall neutron flux spectrum                         [n/cm^2/s]
+  2a  helium production in the SS316 vacuum vessel             [appm/FPY]
+  2b  NRT dpa in the W first wall, FLiBe vs Pb-17Li blanket    [dpa/FPY]
+  2c  prompt nuclear heating of the TF coil, 100% SS316 vs
+      50% SS316 + 50% Cu                                       [kW]
+  2d  TBR for FLiBe vs Pb-17Li, where tritium is bred, and its
+      dependence on the Li-6 enrichment
+
+Usage, in WSL, from the folder that contains generomak/ and deliverables/:
+
+    python -m deliverables.generomak_part2 run --stage main    --fendl F
+    python -m deliverables.generomak_part2 run --stage heating --endf E
+    python -m deliverables.generomak_part2 run --stage scan    --fendl F
+    python -m deliverables.generomak_part2 report
+
+(F, E = paths to the FENDL-3.2 and ENDF/B-VIII.1 cross_sections.xml;
+deliverables/run_all.sh runs everything.)
+
+Each run writes deliverables/runs/<case>/: OpenMC output plus result.json,
+which holds physical results with 1-sigma statistical errors. `report` reads
+every result.json and writes the tables and figures in deliverables/results/.
+
+Nuclear data: FENDL-3.2 (the fusion reference library) for everything except
+heating. Heating needs photon transport, which crashes this OpenMC build with
+FENDL photon data (see generomak.materials.check_photon_data), so the TF
+cases use ENDF/B-VIII.1.
+"""
+
+import argparse
+import json
+import shutil
+import time
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import openmc
+from matplotlib.colors import LogNorm
+
+from generomak import tallies
+from generomak.build import GeneromakModel, build_model
+from generomak.materials import configure_cross_sections
+from generomak.params import JOULE_PER_MEV, GeneromakParams
+from generomak.plots import (OPENMC_COLOR, REFERENCE_COLOR, plot_geometry,
+                             plot_spectra)
+
+HERE = Path(__file__).resolve().parent
+RUNS = HERE / "runs"
+RESULTS = HERE / "results"
+
+# ---------------------------------------------------------------------------
+# Assignment inputs and constants
+# ---------------------------------------------------------------------------
+
+P_FUS_MW = 200.0                    # assignment: 200 MW D-T fusion power
+FPY_S = 365.25 * 24 * 3600          # one full-power year [s]
+
+# NRT model (Norgett, Robinson, Torrens, Nucl. Eng. Des. 33 (1975) 50):
+# displacements per PKA = 0.8 T_dam / (2 E_d). OpenMC's "damage-energy"
+# score is the NJOY damage energy (MT 444, already Lindhard-partitioned),
+# so summed over all PKAs it is the T_dam in the formula.
+# E_d(W) = 90 eV: the ASTM E521 recommended displacement energy for W.
+NRT_EFFICIENCY = 0.8
+ED_TUNGSTEN_EV = 90.0
+
+# Li-6 atom % values for the enrichment scan (first = natural lithium).
+LI6_SCAN = (100.0 * openmc.data.NATURAL_ABUNDANCE["Li6"],
+            20.0, 40.0, 60.0, 90.0, 100.0)
+
+BREEDERS = {"flibe": "FLiBe", "pbli": "Pb-17Li"}
+TF_LABELS = {"ss316l": "100% SS316", "ss316l_cu": "50% SS316 + 50% Cu",
+             "magnet": "default smear (50% SS / 30% Cu / 20% void)"}
+VV_WALLS = ("vv_inner_wall", "vv_outer_wall")
+
+# Extra tally names (the generomak package defines the FW spectrum, TBR and
+# heating tallies; these are specific to the assignment questions).
+HE = "vv_he4_production"
+DAMAGE = "fw_damage_energy"
+T_NUCLIDE = "tritium_by_nuclide"
+T_MESH = "tritium_mesh"
+TF_PARTICLE = "tf_heating_by_particle"
+TF_PARTICLES = ("neutron", "photon", "electron", "positron")
+MESH_CM = 4.0  # R-Z resolution of the tritium-production map
+
+# Variance reduction for the heating cases. The TF sits behind ~80 cm of
+# breeder and shield, so few analog histories reach it. OpenMC's MAGIC
+# method (Davis & Turner, Ann. Nucl. Energy 38 (2011) 1123) builds weight
+# windows from the mesh flux of a preliminary run, updated every batch so
+# the windows push particles progressively deeper. Weight windows split
+# and roulette particles while preserving expected weight, so the tallies
+# stay unbiased; only their variance changes.
+WW_MESH_CM = 10.0
+WW_PARTICLES, WW_BATCHES = 2_000, 20
+WW_MAX_SPLITS = 200
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    blanket: str     # "flibe" or "pbli": fills every breeder-filled layer
+    tf: str          # material key for the tf_coil layer
+    li6_pct: float   # Li-6 atom % in the breeder's lithium
+    library: str     # "fendl" or "endf"
+    heating: bool    # photon transport + heating tallies
+    detail: bool     # He, dpa and the tritium map (the two baseline cases)
+
+
+def _cases() -> dict[str, list[Case]]:
+    main = [Case(f"{b}_baseline", b, "magnet", 90.0, "fendl", False, True)
+            for b in BREEDERS]
+    heating = [Case(f"tf_{tf}", "flibe", tf, 90.0, "endf", True, False)
+               for tf in ("ss316l", "ss316l_cu")]
+    scan = [Case(f"scan_{b}_li6_{pct:.1f}", b, "magnet", pct, "fendl",
+                 False, False) for b in BREEDERS for pct in LI6_SCAN]
+    return {"main": main, "heating": heating, "scan": scan}
+
+
+CASES = _cases()
+
+
+def params_for(case: Case) -> GeneromakParams:
+    """Generomak defaults, changed only where the assignment says so.
+
+    - P_fus = 200 MW.
+    - Both vacuum-vessel walls are SS316 (assignment 2a). ARC uses
+      Inconel-718; the blanket tank stays Inconel-718.
+      ASSUMPTION: SS316L composition (PNNL-15870 #301) stands in for SS316;
+      the grades differ only in carbon (0.03 vs 0.08 wt%).
+    - The first wall is already tungsten (assignment 2b).
+    - Every FLiBe-filled layer (VV cooling channel and blanket) becomes the
+      chosen breeder. ASSUMPTION: Pb-17Li simply replaces FLiBe in the same
+      geometry, Be multiplier included, at the same Li-6 enrichment, so the
+      comparison isolates the breeder material.
+    - The TF coil takes the chosen material (assignment 2c).
+    """
+    base = GeneromakParams()
+    layers = []
+    for layer in base.layers:
+        material = layer.material
+        if material == "flibe":
+            material = case.blanket
+        if layer.name in VV_WALLS:
+            material = "ss316l"
+        if layer.name == "tf_coil":
+            material = case.tf
+        layers.append(replace(layer, material=material))
+    return replace(base, P_fus_MW=P_FUS_MW, li6_enrichment_pct=case.li6_pct,
+                   layers=tuple(layers))
+
+
+# ---------------------------------------------------------------------------
+# Tallies
+# ---------------------------------------------------------------------------
+
+def add_tallies(gm: GeneromakModel, case: Case) -> openmc.CylindricalMesh:
+    """Append the assignment-specific tallies; return the tritium mesh
+    (None if not tallied)."""
+    cells = gm.build.cells
+    new = []
+    breeder_cells = [c for c in cells.values()
+                     if c.fill is not None and c.fill.name == case.blanket]
+
+    # Split of tritium production between Li-6(n,t) and Li-7(n,n't), per cell.
+    by_nuclide = openmc.Tally(name=T_NUCLIDE)
+    by_nuclide.filters = [openmc.CellFilter(breeder_cells)]
+    by_nuclide.nuclides = ["Li6", "Li7"]
+    by_nuclide.scores = ["H3-production"]
+    new.append(by_nuclide)
+
+    mesh = None
+    if case.detail:
+        # Helium: "He4-production" is the total alpha production (MT 207),
+        # summed over every reaction that emits an alpha.
+        he = openmc.Tally(name=HE)
+        he.filters = [openmc.CellFilter([cells[n] for n in VV_WALLS])]
+        he.scores = ["He4-production"]
+
+        damage = openmc.Tally(name=DAMAGE)
+        damage.filters = [openmc.CellFilter([cells["first_wall"]]),
+                          openmc.ParticleFilter(["neutron"])]
+        damage.scores = ["damage-energy"]
+
+        # Where tritium is bred: an R-Z map (one full 2 pi phi bin).
+        b = gm.build
+        mesh = openmc.CylindricalMesh(
+            r_grid=np.arange(0.0, b.r_max + MESH_CM, MESH_CM),
+            z_grid=np.linspace(-b.z_max, b.z_max,
+                               int(np.ceil(2 * b.z_max / MESH_CM)) + 1),
+            name="tritium map")
+        t_map = openmc.Tally(name=T_MESH)
+        t_map.filters = [openmc.MeshFilter(mesh)]
+        t_map.scores = ["H3-production"]
+        new += [he, damage, t_map]
+
+    if case.heating:
+        # TF heating split by particle: neutron KERMA vs photon deposition.
+        tf = openmc.Tally(name=TF_PARTICLE)
+        tf.filters = [openmc.CellFilter([cells["tf_coil"]]),
+                      openmc.ParticleFilter(list(TF_PARTICLES))]
+        tf.scores = ["heating"]
+        new.append(tf)
+
+    gm.model.tallies.extend(new)
+    return mesh
+
+
+# ---------------------------------------------------------------------------
+# Conversion to physical units
+# ---------------------------------------------------------------------------
+
+def atoms_in_cell(cell: openmc.Cell, volume_cm3: float) -> float:
+    """Number of atoms in a material-filled cell (atom/b-cm * 1e24 * V)."""
+    density = sum(cell.fill.get_nuclide_atom_densities().values())
+    return density * 1e24 * volume_cm3
+
+
+def _ms(mean, std) -> list[float]:
+    return [float(mean), float(std)]
+
+
+def _cell_names(sp: openmc.StatePoint, tally: openmc.Tally) -> list[str]:
+    cells = sp.summary.geometry.get_all_cells()
+    return [cells[i].name for i in tally.find_filter(openmc.CellFilter).bins]
+
+
+def analyse(sp: openmc.StatePoint, gm: GeneromakModel, case: Case,
+            p: GeneromakParams, mesh, out: Path) -> dict:
+    S = p.neutron_rate
+    res = {"case": asdict(case),
+           "P_fus_MW": p.P_fus_MW,
+           "neutron_rate_per_s": S,
+           "histories": sp.n_particles * sp.n_batches}
+
+    # 1c: first-wall spectrum (always tallied by generomak).
+    spec = tallies.first_wall_spectrum(sp, p, gm.volumes["first_wall"])
+    tallies.save_spectrum_csv(spec, out / "first_wall_spectrum.csv")
+    res["fw_flux_n_cm2_s"] = _ms(spec.total, spec.total_std_dev)
+
+    # 2d: TBR, per cell and per lithium isotope.
+    res["tbr"] = _ms(*tallies.model_total(sp, tallies.TRITIUM))
+    res["tbr_by_cell"] = {c: _ms(m, s) for c, (m, s) in
+                          tallies.per_cell(sp, tallies.TRITIUM).items()
+                          if m > 0}
+    t = sp.get_tally(name=T_NUCLIDE)
+    res["tbr_by_cell_nuclide"] = {
+        cell: {nuc: _ms(t.mean[i, j, 0], t.std_dev[i, j, 0])
+               for j, nuc in enumerate(t.nuclides)}
+        for i, cell in enumerate(_cell_names(sp, t))}
+    for nuc in ("Li6", "Li7"):
+        parts = [v[nuc] for v in res["tbr_by_cell_nuclide"].values()]
+        res[f"tbr_{nuc}"] = _ms(sum(m for m, _ in parts),
+                                np.sqrt(sum(s**2 for _, s in parts)))
+
+    if case.detail:
+        # 2a: He appm = alphas made in one FPY / atoms in the cell * 1e6.
+        he = {}
+        made, made_var, atoms_total = 0.0, 0.0, 0.0
+        for cell, (m, s) in tallies.per_cell(sp, HE).items():
+            atoms = atoms_in_cell(gm.build.cells[cell], gm.volumes[cell])
+            k = S * FPY_S / atoms * 1e6
+            he[cell] = {"appm_per_fpy": _ms(m * k, s * k),
+                        "volume_cm3": gm.volumes[cell], "atoms": atoms}
+            made += m
+            made_var += s**2
+            atoms_total += atoms
+        # Whole VV (both walls). Errors added in quadrature (treats the two
+        # cells as independent; they are scored by the same histories, so
+        # this is approximate, but the inner wall dominates).
+        k = S * FPY_S / atoms_total * 1e6
+        he["vv_total"] = {"appm_per_fpy": _ms(made * k, np.sqrt(made_var) * k),
+                          "atoms": atoms_total}
+        res["he_vv"] = he
+
+        # 2b: NRT dpa in the tungsten first wall.
+        (m, s), = tallies.per_cell(sp, DAMAGE).values()
+        atoms = atoms_in_cell(gm.build.cells["first_wall"],
+                              gm.volumes["first_wall"])
+        k = NRT_EFFICIENCY / (2 * ED_TUNGSTEN_EV) * S * FPY_S / atoms
+        res["fw_dpa_per_fpy"] = _ms(m * k, s * k)
+        res["fw_damage_energy_eV_per_src"] = _ms(m, s)
+
+        # Tritium map: tritons / cm^3 / s. OpenMC orders mesh bins r-fastest
+        # (Fortran order of (nr, nphi, nz)).
+        tm = sp.get_tally(name=T_MESH)
+        shape = mesh.dimension
+        vol = mesh.volumes
+        mean = tm.mean.ravel().reshape(shape, order="F") / vol * S
+        std = tm.std_dev.ravel().reshape(shape, order="F") / vol * S
+        np.savez_compressed(
+            out / "tritium_map.npz", r_grid=mesh.r_grid, z_grid=mesh.z_grid,
+            density=mean[:, 0, :], std_dev=std[:, 0, :],
+            **{f"boundary_{i}": b.points
+               for i, b in enumerate(gm.build.boundaries)})
+
+    if case.heating:
+        to_w = tallies.ev_per_neutron_to_watts(p)
+        total, total_sd = tallies.model_total(sp, tallies.HEATING)
+        res["heating_total_MW"] = _ms(total * to_w / 1e6,
+                                      total_sd * to_w / 1e6)
+        res["heating_by_cell_MW"] = {
+            c: _ms(m * to_w / 1e6, s * to_w / 1e6) for c, (m, s) in
+            tallies.per_cell(sp, tallies.HEATING).items() if m > 0}
+        tf = sp.get_tally(name=TF_PARTICLE)
+        res["tf_heating_kW"] = [v * 1e3 for v in
+                                res["heating_by_cell_MW"]["tf_coil"]]
+        res["tf_heating_by_particle_kW"] = {
+            part: _ms(tf.mean.ravel()[i] * to_w / 1e3,
+                      tf.std_dev.ravel()[i] * to_w / 1e3)
+            for i, part in enumerate(TF_PARTICLES)}
+        # Gamma heating = photon + the electrons/positrons the photons make
+        # (OpenMC deposits that energy under the e-/e+ particle type).
+        gam = [res["tf_heating_by_particle_kW"][q]
+               for q in TF_PARTICLES[1:]]
+        res["tf_heating_gamma_kW"] = _ms(sum(m for m, _ in gam),
+                                         np.sqrt(sum(s**2 for _, s in gam)))
+        res["tf_volume_cm3"] = gm.volumes["tf_coil"]
+        res["tf_density_g_cm3"] = (
+            gm.build.cells["tf_coil"].fill.get_mass_density())
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Running
+# ---------------------------------------------------------------------------
+
+def generate_weight_windows(gm: GeneromakModel, workdir: Path) -> None:
+    """Short MAGIC run (neutron and photon windows on a coarse R-Z mesh),
+    then switch the model's settings to use the resulting windows."""
+    settings = gm.model.settings
+    production = settings.particles, settings.batches
+    b = gm.build
+    mesh = openmc.CylindricalMesh(
+        r_grid=np.arange(0.0, b.r_max + WW_MESH_CM, WW_MESH_CM),
+        z_grid=np.linspace(-b.z_max, b.z_max,
+                           int(np.ceil(2 * b.z_max / WW_MESH_CM)) + 1),
+        name="weight-window mesh")
+    settings.weight_window_generators = [
+        openmc.WeightWindowGenerator(mesh, particle_type=part,
+                                     method="magic",
+                                     max_realizations=WW_BATCHES,
+                                     update_interval=1, on_the_fly=True)
+        for part in ("neutron", "photon")]
+    # Cap splitting per history in BOTH runs. OpenMC's default cap (1e7)
+    # lets early, poorly converged windows split one history into millions
+    # of particles, which exhausted memory in a first attempt.
+    settings.max_history_splits = WW_MAX_SPLITS
+    settings.particles, settings.batches = WW_PARTICLES, WW_BATCHES
+    workdir.mkdir(parents=True)
+    gm.model.run(cwd=workdir, output=False)
+
+    settings.weight_window_generators = []
+    # Load the windows as objects so their mesh is written into model.xml.
+    settings.weight_windows = openmc.hdf5_to_wws(
+        str(workdir / "weight_windows.h5"))
+    settings.weight_windows_on = True
+    settings.particles, settings.batches = production
+
+
+def run_case(case: Case, xs: dict[str, str], particles: int, batches: int,
+             seed: int) -> dict:
+    configure_cross_sections(xs[case.library])
+    p = params_for(case)
+    gm = build_model(p, particles, batches, tbr=True, heating=case.heating,
+                     seed=seed)
+    mesh = add_tallies(gm, case)
+
+    out = RUNS / case.name
+    if out.exists():
+        shutil.rmtree(out)  # never mix statepoints from different runs
+    out.mkdir(parents=True)
+    if case.detail:
+        plot_geometry(gm.build, p, str(out / "geometry.png"))
+
+    start = time.time()
+    if case.heating:
+        generate_weight_windows(gm, out / "ww_generation")
+    statepoint = gm.model.run(cwd=out, output=False)
+    elapsed = time.time() - start
+    with openmc.StatePoint(statepoint) as sp:
+        res = analyse(sp, gm, case, p, mesh, out)
+    res["library"] = xs[case.library]
+    res["runtime_s"] = elapsed
+    (out / "result.json").write_text(json.dumps(res, indent=2, default=lambda o: o.item()))
+    print(f"[{case.name}] {res['histories']:,} histories in {elapsed:.0f} s;"
+          f" TBR {res['tbr'][0]:.4f} +/- {res['tbr'][1]:.4f}", flush=True)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Report: tables and figures from the saved result.json files
+# ---------------------------------------------------------------------------
+
+def _load(name: str) -> dict | None:
+    path = RUNS / name / "result.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _pm(ms, fmt=".3e", unit="") -> str:
+    m, s = ms
+    rel = f" ({s / m:.1%})" if m else ""
+    return f"{m:{fmt}} ± {s:{fmt}}{unit}{rel}"
+
+
+def _pretty_cell(name: str) -> str:
+    return name.replace("_", " ")
+
+
+def report() -> None:
+    RESULTS.mkdir(exist_ok=True)
+    base = {b: _load(f"{b}_baseline") for b in BREEDERS}
+    heat = {tf: _load(f"tf_{tf}") for tf in ("ss316l", "ss316l_cu")}
+    scan = {b: [r for pct in LI6_SCAN
+                if (r := _load(f"scan_{b}_li6_{pct:.1f}"))]
+            for b in BREEDERS}
+    p = params_for(CASES["main"][0])
+
+    lines = ["# Generomak Part 2: numerical results", "",
+             "Generated by `generomak_part2.py report`. Errors are 1σ "
+             "statistical (Monte Carlo) only.", "",
+             "## Inputs", "",
+             "| Quantity | Value |", "|---|---|",
+             f"| D-T fusion power | {P_FUS_MW:.0f} MW |",
+             f"| Neutron source rate S = P/Q_DT | {p.neutron_rate:.4e} n/s |",
+             f"| Full-power year | {FPY_S:.4e} s |",
+             f"| Li-6 enrichment (baseline) | 90 at% |",
+             f"| W displacement energy E_d (NRT) | {ED_TUNGSTEN_EV:.0f} eV |",
+             "| Vacuum vessel walls | SS316 (PNNL-15870 #301, 316L) |",
+             "| First wall | W, 0.2 cm |",
+             "| Libraries | FENDL-3.2 (flux, He, dpa, TBR); "
+             "ENDF/B-VIII.1 (heating, photon transport) |", ""]
+
+    # 1c / per-blanket main results
+    if all(base.values()):
+        lines += ["## 1c, 2a, 2b, 2d: baseline cases (FENDL-3.2)", "",
+                  "| Quantity | FLiBe blanket | Pb-17Li blanket |",
+                  "|---|---|---|"]
+        rows = [
+            ("Source histories", lambda r: f"{r['histories']:,}"),
+            ("FW flux, total [n/cm²/s]",
+             lambda r: _pm(r["fw_flux_n_cm2_s"])),
+            ("He in VV, both walls [appm/FPY]",
+             lambda r: _pm(r["he_vv"]["vv_total"]["appm_per_fpy"], ".2f")),
+            ("He in VV inner wall (1 cm) [appm/FPY]",
+             lambda r: _pm(r["he_vv"]["vv_inner_wall"]["appm_per_fpy"],
+                           ".2f")),
+            ("He in VV outer wall (3 cm) [appm/FPY]",
+             lambda r: _pm(r["he_vv"]["vv_outer_wall"]["appm_per_fpy"],
+                           ".2f")),
+            ("W first wall damage [dpa/FPY]",
+             lambda r: _pm(r["fw_dpa_per_fpy"], ".3f")),
+            ("TBR", lambda r: _pm(r["tbr"], ".4f")),
+            ("  from Li-6", lambda r: _pm(r["tbr_Li6"], ".4f")),
+            ("  from Li-7", lambda r: _pm(r["tbr_Li7"], ".4f")),
+        ]
+        for label, f in rows:
+            lines.append(f"| {label} | {f(base['flibe'])} | "
+                         f"{f(base['pbli'])} |")
+        lines += ["", "### Where tritium is bred (fraction of TBR, by cell)",
+                  "", "| Cell | FLiBe | Pb-17Li |", "|---|---|---|"]
+        cells = sorted(set(base["flibe"]["tbr_by_cell"])
+                       | set(base["pbli"]["tbr_by_cell"]),
+                       key=lambda c: -base["flibe"]["tbr_by_cell"]
+                       .get(c, [0])[0])
+        for c in cells:
+            vals = []
+            for b in BREEDERS:
+                r = base[b]
+                m = r["tbr_by_cell"].get(c, [0.0, 0.0])
+                vals.append(f"{m[0]:.4f} ({m[0] / r['tbr'][0]:.1%})")
+            lines.append(f"| {_pretty_cell(c)} | {vals[0]} | {vals[1]} |")
+        lines.append("")
+
+        plot_spectra({f"{BREEDERS[b]} blanket":
+                      tallies.load_spectrum_csv(
+                          RUNS / f"{b}_baseline" / "first_wall_spectrum.csv")
+                      for b in BREEDERS},
+                     str(RESULTS / "fw_flux_spectrum.png"),
+                     f"Average neutron flux spectrum in the W first wall, "
+                     f"P_fus = {P_FUS_MW:.0f} MW (FENDL-3.2)")
+        for b in BREEDERS:
+            shutil.copy(RUNS / f"{b}_baseline" / "first_wall_spectrum.csv",
+                        RESULTS / f"fw_flux_spectrum_{b}.csv")
+            shutil.copy(RUNS / f"{b}_baseline" / "geometry.png",
+                        RESULTS / f"geometry_{b}.png")
+        plot_tritium_maps()
+
+    # 2c
+    if all(heat.values()):
+        lines += ["## 2c: TF prompt nuclear heating (ENDF/B-VIII.1, "
+                  "neutron + photon transport, FLiBe blanket)", "",
+                  "| Quantity | 100% SS316 | 50% SS316 + 50% Cu |",
+                  "|---|---|---|"]
+        rows = [
+            ("Source histories", lambda r: f"{r['histories']:,}"),
+            ("TF density [g/cm³]", lambda r: f"{r['tf_density_g_cm3']:.3f}"),
+            ("TF heating, total [kW]",
+             lambda r: _pm(r["tf_heating_kW"], ".2f")),
+            ("  neutron [kW]", lambda r: _pm(
+                r["tf_heating_by_particle_kW"]["neutron"], ".2f")),
+            ("  gamma (photon + e±) [kW]",
+             lambda r: _pm(r["tf_heating_gamma_kW"], ".2f")),
+            ("TF mean heating density [mW/cm³]", lambda r: (
+                f"{r['tf_heating_kW'][0] * 1e6 / r['tf_volume_cm3']:.3f}")),
+            ("Total machine heating [MW]",
+             lambda r: _pm(r["heating_total_MW"], ".1f")),
+            ("TBR (ENDF/B-VIII.1 cross-check)",
+             lambda r: _pm(r["tbr"], ".4f")),
+        ]
+        for label, f in rows:
+            lines.append(f"| {label} | {f(heat['ss316l'])} | "
+                         f"{f(heat['ss316l_cu'])} |")
+        lines += ["", "Heating by cell [MW] (100% SS316 TF case):", "",
+                  "| Cell | MW |", "|---|---|"]
+        for c, ms in heat["ss316l"]["heating_by_cell_MW"].items():
+            lines.append(f"| {_pretty_cell(c)} | {_pm(ms, '.4g')} |")
+        lines.append("")
+        plot_tf_heating(heat)
+
+    # 2d scan
+    if all(scan.values()):
+        lines += ["## 2d: TBR vs Li-6 enrichment (FENDL-3.2)", "",
+                  "| Li-6 [at%] | FLiBe TBR | (Li-6 / Li-7) | "
+                  "Pb-17Li TBR | (Li-6 / Li-7) |", "|---|---|---|---|---|"]
+        for rf, rp in zip(scan["flibe"], scan["pbli"]):
+            lines.append(
+                f"| {rf['case']['li6_pct']:.1f} | {_pm(rf['tbr'], '.4f')} | "
+                f"{rf['tbr_Li6'][0]:.3f} / {rf['tbr_Li7'][0]:.3f} | "
+                f"{_pm(rp['tbr'], '.4f')} | "
+                f"{rp['tbr_Li6'][0]:.3f} / {rp['tbr_Li7'][0]:.3f} |")
+        lines.append("")
+        plot_li6_scan(scan)
+
+    shutil.copy(HERE.parent / "generomak" / "figures" / "source_check.png",
+                RESULTS / "source_check.png")
+    summary = {"baseline": base, "tf_heating": heat, "li6_scan": scan}
+    (RESULTS / "summary.json").write_text(json.dumps(summary, indent=2, default=lambda o: o.item()))
+    (RESULTS / "summary.md").write_text("\n".join(lines) + "\n",
+                                        encoding="utf-8")
+    write_code_listing()
+    print(f"wrote {RESULTS}")
+
+
+def plot_tritium_maps() -> None:
+    """R-Z map of tritium production density, and the outboard-midplane
+    radial profile, for both breeders."""
+    maps = {b: np.load(RUNS / f"{b}_baseline" / "tritium_map.npz")
+            for b in BREEDERS}
+    vmax = max(m["density"].max() for m in maps.values())
+    norm = LogNorm(vmin=vmax * 1e-4, vmax=vmax)
+
+    fig, axes = plt.subplots(1, 3, figsize=(17, 7),
+                             gridspec_kw={"width_ratios": [1, 1, 1.3]})
+    for ax, (b, m) in zip(axes[:2], maps.items()):
+        d = np.where(m["density"] > 0, m["density"], np.nan)
+        im = ax.pcolormesh(m["r_grid"], m["z_grid"], d.T, norm=norm,
+                           cmap="Blues", shading="flat")
+        for key in sorted(k for k in m.files if k.startswith("boundary_")):
+            pts = np.vstack([m[key], m[key][:1]])
+            ax.plot(pts[:, 0], pts[:, 1], color="0.35", lw=0.4)
+        ax.set_aspect("equal")
+        ax.set_xlim(150, 650)
+        ax.set_ylim(-450, 450)
+        ax.set_title(f"{BREEDERS[b]} blanket")
+        ax.set_xlabel("R [cm]")
+    axes[0].set_ylabel("Z [cm]")
+    axes[1].tick_params(labelleft=False)
+    fig.colorbar(im, ax=axes[:2], shrink=0.8,
+                 label="Tritium production [tritons / cm³ / s]")
+
+    ax = axes[2]
+    for (b, m), color in zip(maps.items(), (OPENMC_COLOR, REFERENCE_COLOR)):
+        z = m["z_grid"]
+        k = np.searchsorted(z, 0.0) - 1  # z bin containing the midplane
+        r = m["r_grid"]
+        ax.stairs(m["density"][:, k], r, color=color, lw=2,
+                  label=f"{BREEDERS[b]}")
+        lo = m["density"][:, k] - m["std_dev"][:, k]
+        hi = m["density"][:, k] + m["std_dev"][:, k]
+        ax.stairs(hi, r, baseline=lo, fill=True, color=color, alpha=0.25)
+    # Layer boundaries at the outboard midplane (vertex 0 = theta 0).
+    m = maps["flibe"]
+    for key in sorted(k for k in m.files if k.startswith("boundary_")):
+        ax.axvline(m[key][0, 0], color="0.75", lw=0.6)
+    ax.set_yscale("log")
+    ax.set_ylim(vmax * 1e-6, vmax * 3)
+    for label, (i, j) in {"VV + channel": (2, 6), "blanket": (6, 7),
+                          "shield": (8, 9)}.items():
+        r_mid = 0.5 * (m[f"boundary_{i}"][0, 0] + m[f"boundary_{j}"][0, 0])
+        ax.text(r_mid, 0.02, label, transform=ax.get_xaxis_transform(),
+                ha="center", va="bottom", fontsize=9, color="0.3")
+    # From the plasma edge to the outside of the shield (boundary k is the
+    # outer surface of layer k-1; layer 8 is the shield).
+    ax.set_xlim(m["boundary_0"][0, 0] - 5, m["boundary_9"][0, 0] + 5)
+    ax.set_xlabel("R [cm] (outboard midplane; gray lines = layer boundaries)")
+    ax.set_ylabel("Tritium production [tritons / cm³ / s]")
+    ax.set_title("Outboard-midplane profile")
+    ax.grid(True, which="major", alpha=0.3)
+    ax.legend(loc="upper right")
+    fig.suptitle(f"Where tritium is bred, P_fus = {P_FUS_MW:.0f} MW, "
+                 "90% Li-6 (FENDL-3.2)")
+    fig.savefig(RESULTS / "tritium_production_map.png", dpi=150,
+                bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_li6_scan(scan: dict[str, list[dict]]) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharey=True)
+    for ax, (b, runs) in zip(axes, scan.items()):
+        x = [r["case"]["li6_pct"] for r in runs]
+        for key, label, style in (("tbr", "total", "-o"),
+                                  ("tbr_Li6", "Li-6(n,t)α", "--s"),
+                                  ("tbr_Li7", "Li-7(n,n't)α", ":^")):
+            y = np.array([r[key] for r in runs])
+            ax.errorbar(x, y[:, 0], yerr=y[:, 1], fmt=style, ms=6,
+                        color=OPENMC_COLOR if b == "flibe"
+                        else REFERENCE_COLOR, lw=2, capsize=3, label=label)
+        ax.axhline(1.0, color="0.5", lw=1)
+        ax.set_title(f"{BREEDERS[b]} blanket")
+        ax.set_xlabel("Li-6 enrichment [at% of Li]")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+    axes[0].set_ylabel("Tritons per source neutron")
+    fig.suptitle("TBR vs Li-6 enrichment (FENDL-3.2)")
+    fig.tight_layout()
+    fig.savefig(RESULTS / "tbr_vs_li6.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_tf_heating(heat: dict[str, dict]) -> None:
+    fig, ax = plt.subplots(figsize=(7, 5))
+    labels = [TF_LABELS[k] for k in heat]
+    x = np.arange(len(heat))
+    bottom = np.zeros(len(heat))
+    parts = (("neutron", OPENMC_COLOR, lambda r: r[
+                 "tf_heating_by_particle_kW"]["neutron"]),
+             ("gamma (photon + e±)", REFERENCE_COLOR,
+              lambda r: r["tf_heating_gamma_kW"]))
+    for part, color, get in parts:
+        v = np.array([get(r) for r in heat.values()])
+        ax.bar(x, v[:, 0], 0.5, bottom=bottom, yerr=v[:, 1], color=color,
+               edgecolor="white", linewidth=2, capsize=4, label=part)
+        bottom += v[:, 0]
+    for xi, r in zip(x, heat.values()):
+        m, s = r["tf_heating_kW"]
+        ax.annotate(f"{m:.1f} ± {s:.1f} kW", (xi, bottom[xi] + s),
+                    xytext=(0, 6), textcoords="offset points", ha="center")
+    ax.set_xticks(x, labels)
+    ax.set_ylabel("Prompt nuclear heating in TF [kW]")
+    ax.set_ylim(0, bottom.max() * 1.25)
+    ax.set_title(f"TF nuclear heat load, P_fus = {P_FUS_MW:.0f} MW "
+                 "(ENDF/B-VIII.1)")
+    ax.legend(loc="upper center", framealpha=1)
+    ax.grid(True, axis="y", alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(RESULTS / "tf_heating.png", dpi=150)
+    plt.close(fig)
+
+
+def write_code_listing() -> None:
+    """All model source in one file, for the report appendix (3c)."""
+    files = sorted((HERE.parent / "generomak").glob("*.py"))
+    files.append(Path(__file__).resolve())
+    parts = []
+    for f in files:
+        rel = f.relative_to(HERE.parent).as_posix()
+        parts.append(f"# {'=' * 74}\n# FILE: {rel}\n# {'=' * 74}\n\n"
+                     + f.read_text(encoding="utf-8"))
+    (HERE / "generomak_code_listing.py.txt").write_text(
+        "\n\n".join(parts), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+DEFAULT_BUDGET = {"main": (20_000, 20), "heating": (8_000, 20),
+                  "scan": (2_500, 12)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="run OpenMC for one stage")
+    run.add_argument("--stage", choices=list(CASES), required=True)
+    run.add_argument("--case", help="run only the case with this name")
+    run.add_argument("--fendl", help="FENDL-3.2 cross_sections.xml")
+    run.add_argument("--endf", help="ENDF/B-VIII.1 cross_sections.xml")
+    run.add_argument("--particles", type=int,
+                     help="per batch (default depends on stage)")
+    run.add_argument("--batches", type=int)
+    run.add_argument("--seed", type=int, default=1)
+    sub.add_parser("report", help="tables and figures from saved runs")
+    args = parser.parse_args()
+
+    if args.command == "report":
+        report()
+        return
+    xs = {"fendl": args.fendl, "endf": args.endf}
+    particles, batches = DEFAULT_BUDGET[args.stage]
+    for case in CASES[args.stage]:
+        if args.case and case.name != args.case:
+            continue
+        if not xs[case.library]:
+            parser.error(f"case {case.name} needs --{case.library}")
+        run_case(case, xs, args.particles or particles,
+                 args.batches or batches, args.seed)
+
+
+if __name__ == "__main__":
+    main()

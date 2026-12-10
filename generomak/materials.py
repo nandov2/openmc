@@ -179,6 +179,33 @@ def _flibe(p: GeneromakParams) -> openmc.Material:
     return mat
 
 
+# Pb-17Li eutectic density rho = 10520.35 - 1.19051 T  [kg/m3, T in K]
+# (Mas de les Valls et al., J. Nucl. Mater. 376 (2008) 353, recommended
+# correlation). ASSUMPTION: liquid metal at 773 K (500 C), a typical
+# blanket operating point (melting point ~508 K).
+PBLI_TEMPERATURE_K = 773.0
+PBLI_LI_ATOM_PCT = 17.0  # eutectic: Pb-17 at% Li
+
+
+def pbli_density(temperature_k: float) -> float:
+    """Pb-17Li density in g/cm3 at the given temperature."""
+    return (10520.35 - 1.19051 * temperature_k) / 1000.0
+
+
+def _pbli(p: GeneromakParams) -> openmc.Material:
+    """Lead-lithium eutectic breeder, Pb-17Li (17 at% Li, 83 at% Pb).
+    Pb multiplies neutrons via Pb(n,2n); lithium is enriched in Li-6 to
+    `p.li6_enrichment_pct`, the same parameter as FLiBe."""
+    mat = openmc.Material(name="pbli")
+    mat.add_element("Pb", 100.0 - PBLI_LI_ATOM_PCT, "ao")
+    mat.add_element("Li", PBLI_LI_ATOM_PCT, "ao",
+                    enrichment=p.li6_enrichment_pct,
+                    enrichment_target="Li6",
+                    enrichment_type="ao")
+    mat.set_density("g/cm3", pbli_density(PBLI_TEMPERATURE_K))
+    return mat
+
+
 # ASSUMPTION: superconducting-magnet winding packs (TF, CS, PF) are smeared
 # into one homogeneous mixture by volume. The remaining 20% is cryogenic
 # helium and insulation, modelled as void. REBCO tape layers are neglected.
@@ -194,6 +221,13 @@ def _magnet(p: GeneromakParams) -> openmc.Material:
                                          name="magnet")
 
 
+def _ss316l_cu(p: GeneromakParams) -> openmc.Material:
+    """TF variant for the assignment's heat-load comparison: 50% SS316L,
+    50% Cu by volume, no void."""
+    return openmc.Material.mix_materials([_ss316l(p), _copper(p)],
+                                         [0.5, 0.5], "vo", name="ss316l_cu")
+
+
 # Registry: material key (used in the layer table) -> builder.
 # "void" is not here: void regions get fill=None in geometry.py.
 _BUILDERS = {
@@ -204,7 +238,9 @@ _BUILDERS = {
     "copper": _copper,
     "tih2": _tih2,
     "flibe": _flibe,
+    "pbli": _pbli,
     "magnet": _magnet,
+    "ss316l_cu": _ss316l_cu,
 }
 VOID = "void"
 MATERIAL_KEYS = frozenset(_BUILDERS) | {VOID}

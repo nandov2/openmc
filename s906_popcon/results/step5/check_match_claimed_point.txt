@@ -1,0 +1,62 @@
+
+=== brems_ipb98y2 at <n>=4.750e20, <T>=3.4375 keV
+  W          s906_popcon.py=     7.8453  CFSPOPCON=     7.8482  diff=  -0.036 %
+  tauE       s906_popcon.py=     4.9151  CFSPOPCON=     4.9165  diff=  -0.028 %
+  P_tau      s906_popcon.py=     1.5962  CFSPOPCON=     1.5999  diff=  -0.233 %
+  Pfus       s906_popcon.py=     101.38  CFSPOPCON=     101.49  diff=  -0.103 %
+  Palpha     s906_popcon.py=     20.276  CFSPOPCON=     20.297  diff=  -0.103 %
+  Pohm       s906_popcon.py=     6.8202  CFSPOPCON=     6.8209  diff=  -0.011 %
+  Prad       s906_popcon.py=     4.2319  CFSPOPCON=     4.2358  diff=  -0.091 %
+  Paux       s906_popcon.py=          0  CFSPOPCON=          0  diff=     nan %
+  Q          s906_popcon.py=     14.865  CFSPOPCON=     14.885  diff=  -0.135 %
+  betaN      s906_popcon.py=    0.38255  CFSPOPCON=    0.38259  diff=  -0.011 %
+  fG         s906_popcon.py=    0.29967  CFSPOPCON=    0.29967  diff=  -0.000 %
+  P_LH       s906_popcon.py=     25.765  CFSPOPCON=     25.762  diff=   0.010 %
+  Zeff_check s906_popcon.py=          1  CFSPOPCON=          1  diff=   0.000 %
+
+=== kr_ipb98y2 at <n>=4.750e20, <T>=3.4375 keV
+  W          s906_popcon.py=      7.822  CFSPOPCON=     7.8237  diff=  -0.022 %
+  tauE       s906_popcon.py=     4.9478  CFSPOPCON=     4.9507  diff=  -0.060 %
+  P_tau      s906_popcon.py=     1.5809  CFSPOPCON=     1.5839  diff=  -0.186 %
+  Pfus       s906_popcon.py=     100.02  CFSPOPCON=     100.18  diff=  -0.167 %
+  Palpha     s906_popcon.py=     20.003  CFSPOPCON=     20.037  diff=  -0.167 %
+  Pohm       s906_popcon.py=      8.099  CFSPOPCON=     8.1873  diff=  -1.079 %
+  Prad       s906_popcon.py=     12.771  CFSPOPCON=     12.762  diff=   0.071 %
+  Paux       s906_popcon.py=          0  CFSPOPCON=          0  diff=     nan %
+  Q          s906_popcon.py=     12.349  CFSPOPCON=     12.242  diff=   0.880 %
+  betaN      s906_popcon.py=    0.38255  CFSPOPCON=    0.38259  diff=  -0.011 %
+  fG         s906_popcon.py=    0.29967  CFSPOPCON=    0.29967  diff=  -0.000 %
+  P_LH       s906_popcon.py=     25.765  CFSPOPCON=     25.762  diff=   0.010 %
+  Zeff_check s906_popcon.py=     1.1875  CFSPOPCON=     1.2003  diff=  -1.068 %
+
+=== brems_iter97l at <n>=4.750e20, <T>=3.4375 keV
+  W          s906_popcon.py=     7.8453  CFSPOPCON=     7.8482  diff=  -0.036 %
+  tauE       s906_popcon.py=    0.45848  CFSPOPCON=     0.4588  diff=  -0.069 %
+  P_tau      s906_popcon.py=     17.112  CFSPOPCON=     17.165  diff=  -0.314 %
+  Pfus       s906_popcon.py=     101.38  CFSPOPCON=     101.49  diff=  -0.103 %
+  Palpha     s906_popcon.py=     20.276  CFSPOPCON=     20.297  diff=  -0.103 %
+  Pohm       s906_popcon.py=     6.8202  CFSPOPCON=     6.8209  diff=  -0.011 %
+  Prad       s906_popcon.py=     4.2319  CFSPOPCON=     4.2358  diff=  -0.091 %
+  Paux       s906_popcon.py=          0  CFSPOPCON=          0  diff=     nan %
+  Q          s906_popcon.py=     14.865  CFSPOPCON=     14.885  diff=  -0.135 %
+  betaN      s906_popcon.py=    0.38255  CFSPOPCON=    0.38259  diff=  -0.011 %
+  fG         s906_popcon.py=    0.29967  CFSPOPCON=    0.29967  diff=  -0.000 %
+  P_LH       s906_popcon.py=     25.765  CFSPOPCON=     25.762  diff=   0.010 %
+  Zeff_check s906_popcon.py=          1  CFSPOPCON=          1  diff=   0.000 %
+
+=== kr_iter97l at <n>=4.750e20, <T>=3.4375 keV
+  W          s906_popcon.py=      7.822  CFSPOPCON=     7.8237  diff=  -0.022 %
+  tauE       s906_popcon.py=    0.46219  CFSPOPCON=    0.46269  diff=  -0.108 %
+  P_tau      s906_popcon.py=     16.924  CFSPOPCON=     16.968  diff=  -0.261 %
+  Pfus       s906_popcon.py=     100.02  CFSPOPCON=     100.18  diff=  -0.167 %
+  Palpha     s906_popcon.py=     20.003  CFSPOPCON=     20.037  diff=  -0.167 %
+  Pohm       s906_popcon.py=      8.099  CFSPOPCON=     8.1873  diff=  -1.079 %
+  Prad       s906_popcon.py=     12.771  CFSPOPCON=     12.762  diff=   0.071 %
+  Paux       s906_popcon.py=          0  CFSPOPCON=          0  diff=     nan %
+  Q          s906_popcon.py=     12.349  CFSPOPCON=     12.242  diff=   0.880 %
+  betaN      s906_popcon.py=    0.38255  CFSPOPCON=    0.38259  diff=  -0.011 %
+  fG         s906_popcon.py=    0.29967  CFSPOPCON=    0.29967  diff=  -0.000 %
+  P_LH       s906_popcon.py=     25.765  CFSPOPCON=     25.762  diff=   0.010 %
+  Zeff_check s906_popcon.py=     1.1875  CFSPOPCON=     1.2003  diff=  -1.068 %
+
+worst |diff| over the 4 cases [%]: {'W': 0.036, 'tauE': 0.108, 'P_tau': 0.314, 'Pfus': 0.167, 'Palpha': 0.167, 'Pohm': 1.079, 'Prad': 0.091, 'Q': 0.88, 'betaN': 0.011, 'fG': 0.0, 'P_LH': 0.01, 'Zeff_check': 1.068}

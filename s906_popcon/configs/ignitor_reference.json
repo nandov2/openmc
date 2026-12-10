@@ -1,0 +1,9 @@
+{
+  "_comment": "Ignitor reference (limiter, 13 T / 11 MA). Identical to the Device defaults; written out so a run records its inputs. Sources: PARAMS.md.",
+  "R": 1.32, "a": 0.47, "kappa": 1.83, "delta": 0.4, "V": 10.0, "S": 36.0,
+  "B": 13.0, "Ip": 11.0, "f_bs": 0.078, "A_eff": 2.5, "Zeff": 1.2,
+  "impurity": "Mo", "Lz_table": "data/Mo_coronal_openadas89.csv",
+  "alpha_n": 1.0, "alpha_T": 2.2,
+  "betaN_max": 2.8, "q95_min": 2.0, "fG_max": 1.0, "Paux_max": 18.0, "f_rad_max": 0.9, "Psol_R_max": 0.0,
+  "n0_design": 9.5, "T0_design": 11.0
+}

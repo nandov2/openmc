@@ -12,7 +12,7 @@ import pytest
 
 from generomak.materials import (INCONEL718_WT, SS316L_WT,
                                  configure_cross_sections, flibe_density,
-                                 make_materials)
+                                 make_materials, pbli_density)
 from generomak.params import GeneromakParams, Layer
 
 needs_data = pytest.mark.skipif(
@@ -78,6 +78,25 @@ def test_densities(library_nuclides):
     # Smear: 0.50 * 8.00 (SS316L) + 0.30 * 8.96 (Cu) + 0.20 * void
     assert mats["magnet"].get_mass_density() == pytest.approx(6.688,
                                                               rel=1e-3)
+
+
+@needs_data
+def test_assignment_variants(library_nuclides):
+    """Pb-17Li breeder and the 50/50 SS316/Cu TF used in deliverables/."""
+    layers = (Layer("blanket", "pbli", 50.0, 80.0),
+              Layer("tf_coil", "ss316l_cu", 45.0, 45.0))
+    mats = make_materials(GeneromakParams(layers=layers,
+                                          li6_enrichment_pct=60.0))
+    assert pbli_density(773.0) == pytest.approx(9.600, abs=1e-3)
+    assert mats["pbli"].get_mass_density() == pytest.approx(9.600, abs=1e-3)
+    assert li6_atom_fraction(mats["pbli"]) == pytest.approx(0.60, rel=1e-6)
+    dens = mats["pbli"].get_nuclide_atom_densities()
+    li = dens["Li6"] + dens["Li7"]
+    assert li / sum(dens.values()) == pytest.approx(0.17, rel=1e-6)
+    assert mats["ss316l_cu"].get_mass_density() == pytest.approx(
+        0.5 * 8.00 + 0.5 * 8.96, rel=1e-3)
+    for mat in mats.values():
+        assert not set(mat.get_nuclides()) - library_nuclides
 
 
 @needs_data

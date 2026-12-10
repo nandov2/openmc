@@ -96,6 +96,70 @@ class FluxSpectrum:
         safe = np.where(self.flux > 0, self.flux, 1.0)
         return np.where(self.flux > 0, self.std_dev / safe, np.inf)
 
+    @property
+    def per_unit_energy(self) -> np.ndarray:
+        """phi(E) [n / cm^2 / s / eV]: group flux / group width dE."""
+        return self.flux / np.diff(self.energy_edges)
+
+    @property
+    def per_unit_lethargy(self) -> np.ndarray:
+        """E * phi(E) [n / cm^2 / s]: group flux / lethargy width
+        du = ln(E_hi / E_lo). On a log-energy axis the area under this curve
+        is proportional to flux, so peaks and tails compare fairly."""
+        return self.flux / np.diff(np.log(self.energy_edges))
+
+
+def save_spectrum_csv(spec: FluxSpectrum, path) -> None:
+    """One row per group; the total is written in the header."""
+    table = np.column_stack([spec.energy_edges[:-1], spec.energy_edges[1:],
+                             spec.flux, spec.std_dev])
+    np.savetxt(path, table, delimiter=",", fmt="%.6e",
+               header=f"total_flux={spec.total:.6e},"
+                      f"total_std_dev={spec.total_std_dev:.6e}\n"
+                      "E_low_eV,E_high_eV,flux_n_per_cm2_s,"
+                      "std_dev_n_per_cm2_s")
+
+
+def load_spectrum_csv(path) -> FluxSpectrum:
+    """Inverse of save_spectrum_csv."""
+    with open(path) as f:
+        header = dict(item.split("=") for item in
+                      f.readline().lstrip("# ").strip().split(","))
+    table = np.loadtxt(path, delimiter=",")
+    edges = np.append(table[:, 0], table[-1, 1])
+    return FluxSpectrum(edges, table[:, 2], table[:, 3],
+                        float(header["total_flux"]),
+                        float(header["total_std_dev"]))
+
+
+@dataclass
+class SpectrumSanity:
+    """Physics sanity of a first-wall spectrum."""
+    peak_energy_ev: float     # center of the highest E*phi(E) group > 1 MeV
+    peak_near_birth: bool     # within 1 MeV of the birth energy (the birth
+                              # spectrum is ~0.8 MeV wide, so neighbouring
+                              # groups can hold the maximum)
+    frac_above_10MeV: float    # mostly uncollided source neutrons
+    frac_below_1MeV: float     # neutrons slowed down by scattering
+
+    @property
+    def ok(self) -> bool:
+        """A first wall must see a 14 MeV peak plus a moderated tail
+        (neutrons scattered back from the blanket)."""
+        return self.peak_near_birth and self.frac_below_1MeV > 0.10
+
+
+def spectrum_sanity(spec: FluxSpectrum, birth_energy_ev: float):
+    lo, hi = spec.energy_edges[:-1], spec.energy_edges[1:]
+    fast = lo >= 1e6
+    i_peak = np.flatnonzero(fast)[np.argmax(spec.per_unit_lethargy[fast])]
+    peak = float(np.sqrt(lo[i_peak] * hi[i_peak]))
+    return SpectrumSanity(
+        peak_energy_ev=peak,
+        peak_near_birth=abs(peak - birth_energy_ev) < 1e6,
+        frac_above_10MeV=float(spec.flux[lo >= 1e7].sum() / spec.flux.sum()),
+        frac_below_1MeV=float(spec.flux[hi <= 1e6].sum() / spec.flux.sum()))
+
 
 def first_wall_spectrum(sp: openmc.StatePoint, p: GeneromakParams,
                         fw_volume_cm3: float) -> FluxSpectrum:
